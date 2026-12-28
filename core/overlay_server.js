@@ -131,7 +131,22 @@ function startOverlayServer(opts = {}) {
         });
     }
 
-    function handleAuth(req, res, u) {
+    async function handleAuth(req, res, u) {
+        if (u.pathname === '/auth/dx' && req.method === 'GET' && opts.isAuthPending?.('donateX')) {
+            let ok = false;
+            try {
+                const result = await opts.onAuthCallback('donateX', {
+                    code: u.searchParams.get('code'), state: u.searchParams.get('state')
+                });
+                ok = !!result?.ok;
+            } catch {
+                ok = false;
+            }
+            res.writeHead(ok ? 200 : 400, {'Content-Type': 'text/plain; charset=utf-8',
+                'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer'});
+            res.end(ok ? 'DonateX подключён. Можно закрыть вкладку.' : 'Вход не выполнен. Повторите запрос в таймере.');
+            return;
+        }
         const pending = typeof opts.isAuthPending === 'function' && opts.isAuthPending('donationAlerts');
         if (!pending) {
             notFound(res);
@@ -253,6 +268,7 @@ function startOverlayServer(opts = {}) {
     });
 
     server.on('error', (err) => {
+        opts.onError?.(err);
         console.error(`[overlay] Ошибка сервера на ${host}:${port}:`, err.message);
     });
 

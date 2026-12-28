@@ -17,7 +17,7 @@ function createDxEnv({token = 'dxtok', lastProcessed = START_TIME - 60000, proce
         if (url.includes('/public-donations-hub/negotiate')) {
             return state.neg || {status: 200, json: {connectionToken: 'ctok', availableTransports: [{transport: 'WebSockets'}]}};
         }
-        if (url.includes('/v1/donations')) return state.list;
+        if (url.includes('/v1/donations')) return typeof state.list === 'function' ? state.list(url) : state.list;
         if (url.includes('/v1/user/me')) return state.me || {status: 200, json: {username: 'x'}};
         return {status: 404};
     });
@@ -225,6 +225,7 @@ test('restart: новый токен подключает заново, пуст
     const dx = createDxEnv({neg: {status: 401}, me: {status: 401}});
     await dx.env.clock.advance(100);
     dx.state.neg = null;
+    dx.state.me = {status: 200, json: {id: 42}};
     dx.ctx.token = 'new';
     dx.service.restart();
     await dx.handshake();
@@ -235,4 +236,49 @@ test('restart: новый токен подключает заново, пуст
     dx.service.restart();
     await dx.env.clock.flush();
     assert.equal(dx.statuses().at(-1), 'disconnected');
+});
+
+test('история: разные ID с одинаковой отметкой времени и повторная загрузка', async () => {
+    const list = [2, 1].map(id => ({id, timestamp: iso(START_TIME), amountInRub: id * 100}));
+    const dx = await connectedDx({list, lastProcessed: START_TIME});
+    dx.service.restart();
+    await dx.handshake();
+    assert.deepEqual(dx.donations, [100, 200]);
+});
+
+test('история: вторая страница и новое событие до окончания загрузки', async () => {
+    let finish;
+    const dx = await connectedDx({listResponse: url => {
+        const skip = Number(new URL(url).searchParams.get('skip'));
+        if (skip) return {status: 200, json: [{id: 'first', timestamp: iso(START_TIME), amountInRub: 7}]};
+        return new Promise(resolve => { finish = resolve; });
+    }});
+    dx.invoke('DonationCreated', {id: 'live', amountInRub: 99, timestamp: iso(START_TIME + 500)});
+    finish({status: 200, json: Array.from({length: 50}, (_, i) =>
+        ({id: String(i), timestamp: iso(START_TIME + 100 - i), amountInRub: 1}))});
+    await dx.env.clock.flush();
+    assert.equal(dx.donations.length, 52);
+    assert.ok(dx.donations.includes(7));
+});
+
+test('смена профиля DonateX изолирует одинаковые ID', async () => {
+    const dx = await connectedDx();
+    dx.invoke('DonationCreated', {id: 'same', amountInRub: 10});
+    dx.state.me = {status: 200, json: {username: 'y'}};
+    dx.ctx.token = 'new';
+    dx.service.restart();
+    await dx.handshake();
+    dx.invoke('DonationCreated', {id: 'same', amountInRub: 20});
+    assert.deepEqual(dx.donations, [10, 20]);
+});
+
+test('OAuth: запросы и хаб получают только access token', async () => {
+    const token = 'dx-oauth:' + JSON.stringify({
+        accessToken: 'access-only', refreshToken: 'private-refresh', clientId: 'public', expiresAt: START_TIME + 3600000
+    });
+    const dx = await connectedDx({token});
+    assert.equal(new URL(dx.ws().url).searchParams.get('access_token'), 'access-only');
+    assert.doesNotMatch(JSON.stringify(dx.env.fetchLog), /private-refresh/);
+    const history = dx.env.fetchLog.find(r => r.url.includes('/v1/donations'));
+    assert.equal(history.headers.Authorization, 'Bearer access-only');
 });

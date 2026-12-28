@@ -35,10 +35,11 @@ function createBoosty(deps) {
     const backoff = createBackoff({timers, random});
 
     let creds = null;
+    let freshLogin = false;
     let since = 0;
     let lastEventSec = 0;
     let processed = createIdSet(MAX_PROCESSED_IDS);
-    let stateLoaded = false;
+    let lastDonationSec = 0;
     let levels = new Map();
     let levelsLoadedAt = 0;
     let pollTimer = null;
@@ -55,27 +56,28 @@ function createBoosty(deps) {
     }
 
     function loadState() {
-        if (stateLoaded) return;
-        stateLoaded = true;
         let saved = {};
         try {
             saved = (stateStore && stateStore.load()) || {};
         } catch (e) {
             log.error('[BY] Не удалось прочитать состояние:', e);
         }
+        if (freshLogin || (saved.blog && saved.blog !== creds.blog)) saved = {};
+        freshLogin = false;
         since = Number(saved.since);
+        lastDonationSec = Number(saved.lastDonationSec) || 0;
         lastEventSec = Number(saved.lastEventSec) || 0;
         processed = createIdSet(MAX_PROCESSED_IDS, Array.isArray(saved.processedIds) ? saved.processedIds : []);
         if (!Number.isFinite(since) || since <= 0) {
             since = now();
-            persist();
         }
+        persist();
     }
 
     function persist() {
         if (!stateStore) return;
         try {
-            stateStore.save({since, lastEventSec, processedIds: processed.toArray()});
+            stateStore.save({blog: creds.blog, since, lastDonationSec, lastEventSec, processedIds: processed.toArray()});
         } catch (e) {
             log.error('[BY] Не удалось сохранить состояние:', e);
         }
@@ -83,36 +85,47 @@ function createBoosty(deps) {
 
     function refresh() {
         if (refreshing) return refreshing;
+        const gen = generation;
+        const previous = getCredentials();
         refreshing = (async () => {
             let next;
             try {
-                next = await refreshBoostyTokens(fetchImpl, creds, now());
+                next = await refreshBoostyTokens(fetchImpl, creds, now(), timers);
             } catch (e) {
                 if (e.status === 401 || e.status === 403) throw authError(e.message, e.status);
                 throw e;
             }
+            if (gen !== generation || previous !== getCredentials()) throw new Error('Вход Boosty изменился');
             creds = next;
             try {
-                await saveCredentials(serializeCredentials(creds));
+                await saveCredentials(serializeCredentials(creds), previous);
             } catch (e) {
                 log.error('[BY] Не удалось сохранить обновлённый токен:', e);
             }
         })().finally(() => {
-            refreshing = null;
+            if (gen === generation) refreshing = null;
         });
         return refreshing;
     }
 
     async function apiGet(path, params) {
+        const gen = generation;
+        const check = () => {
+            if (gen !== generation) throw new Error('Запрос Boosty отменён');
+        };
         if (needsRefresh(creds, now())) await refresh();
+        check();
         const query = new URLSearchParams(params || {}).toString();
         const url = `${API_URL}${path}${query ? `?${query}` : ''}`;
         const call = () => requestJson(fetchImpl, timers, url, {headers: {'Authorization': `Bearer ${creds.accessToken}`}});
 
         let res = await call();
+        check();
         if (res.status === 401) {
             await refresh();
+            check();
             res = await call();
+            check();
         }
         if (res.status === 401) throw authError('HTTP 401', 401);
         if (res.status === 403) throw authError('HTTP 403: нет доступа к блогу ' + creds.blog, 403);
@@ -162,22 +175,45 @@ function createBoosty(deps) {
         };
     }
 
-    async function pollDonations() {
-        const json = await apiGet(blogPath('/sales/donation/'), {limit: '50', sort_by: 'time', order: 'gt'});
-        const list = extractDonations(json);
-        if (!list) {
-            warnOnce('donations-shape', '[BY] Неожиданный ответ списка донатов:', JSON.stringify(json).slice(0, 300));
-            return;
+    async function pages(path, params, extract, cutoff) {
+        const list = [];
+        const seen = new Set();
+        for (;;) {
+            const json = await apiGet(path, params);
+            const items = extract(json);
+            if (!Array.isArray(items)) {
+                warnOnce(path, '[BY] Неожиданный ответ:', snippet(json));
+                return [];
+            }
+            if (!items.length) break;
+            const key = JSON.stringify([items[0], items.at(-1)]);
+            if (seen.has(key)) throw new Error('Повтор страницы Boosty');
+            seen.add(key);
+            list.push(...items);
+            if (cutoff && items.some(item => Number(item?.createdAt) < cutoff)) break;
+            const extra = json.extra || {};
+            if (extra.isLast === true || list.length >= Number(extra.total)) break;
+            const cursor = extra.nextOffset || extra.offset;
+            if (!cursor && extra.isLast !== false && !(list.length < Number(extra.total)) &&
+                items.length < Number(params.limit)) break;
+            params.offset = String(cursor || list.length);
         }
+        return list;
+    }
+
+    async function pollDonations() {
+        const cutoff = Math.max(since / 1000, lastDonationSec - EVENTS_OVERLAP_SECONDS);
+        const list = await pages(blogPath('/sales/donation/'),
+            {limit: '50', sort_by: 'time', order: 'gt'}, extractDonations, cutoff);
         const items = list
             .filter((d) => d && d.id !== undefined)
             .sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0));
         for (const d of items) {
             const key = `d:${d.id}`;
-            if (processed.has(key)) continue;
+            const createdSec = Number(d.createdAt);
+            if (!Number.isFinite(createdSec) || createdSec < cutoff || processed.has(key)) continue;
             processed.add(key);
-            const createdMs = (Number(d.createdAt) || 0) * 1000;
-            if (createdMs < since) continue;
+            lastDonationSec = Math.max(lastDonationSec, createdSec);
             const amount = Number(d.amount);
             log.log(`[BY] Донат ${amount} RUB от ${(d.user && d.user.name) || 'Anon'}`);
             credit(amount, {kind: 'donation', id: String(d.id)});
@@ -187,17 +223,12 @@ function createBoosty(deps) {
     async function pollSubscriptions() {
         const nowSec = Math.floor(now() / 1000);
         const fromSec = Math.max(Math.floor(since / 1000), lastEventSec - EVENTS_OVERLAP_SECONDS);
-        const json = await apiGet(`/v1/blog/stat/${encodeURIComponent(creds.blog)}/events`, {
+        const list = await pages(`/v1/blog/stat/${encodeURIComponent(creds.blog)}/events`, {
             from: String(fromSec),
             to: String(nowSec),
             event_types: SUBSCRIPTION_EVENTS.join(','),
             limit: '100'
-        });
-        const list = Array.isArray(json && json.data) ? json.data : null;
-        if (!list) {
-            warnOnce('events-shape', '[BY] Неожиданный ответ списка событий:', JSON.stringify(json).slice(0, 300));
-            return;
-        }
+        }, json => json?.data);
         const events = list
             .filter((e) => e && SUBSCRIPTION_EVENTS.includes(e.eventType))
             .sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0));
@@ -232,17 +263,20 @@ function createBoosty(deps) {
         if (gen !== generation || stopped || authFailed) return;
         try {
             await loadLevels();
-            await pollDonations();
-            await pollSubscriptions();
-            persist();
             if (gen !== generation) return;
+            await pollDonations();
+            if (gen !== generation) return;
+            persist();
+            await pollSubscriptions();
+            if (gen !== generation) return;
+            persist();
             if (status.current !== 'connected') log.log('[BY] Успешное подключение к Boosty');
             status.set('connected');
             backoff.reset();
             schedule(gen, POLL_INTERVAL);
         } catch (e) {
-            persist();
             if (gen !== generation) return;
+            persist();
             if (e.auth) {
                 log.error('[BY] Токен не принят, опрос остановлен:', e.message);
                 authFailed = true;
@@ -266,25 +300,26 @@ function createBoosty(deps) {
             pollTimer = null;
         }
         authFailed = false;
+        refreshing = null;
         levels = new Map();
         levelsLoadedAt = 0;
         creds = deserializeCredentials(getCredentials());
         if (!creds) {
+            freshLogin = true;
             status.set('disconnected');
             return;
         }
+        loadState();
         if (status.current !== 'error') status.set('disconnected');
         poll(generation);
     }
 
     function start() {
-        loadState();
         stopped = false;
         begin();
     }
 
     function restart() {
-        loadState();
         status.reset();
         stopped = false;
         begin();

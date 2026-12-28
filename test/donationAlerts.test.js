@@ -14,7 +14,7 @@ function createDaEnv({token = 'tok', list = [], oauth = null, listResponse = nul
     env.onFetch(async (url) => {
         if (url.endsWith('/user/oauth')) return state.oauth || {status: 200, json: {data: {id: 5, socket_connection_token: 'sock'}}};
         if (url.endsWith('/centrifuge/subscribe')) return {status: 200, json: {channels: [{channel: CHANNEL, token: 'chan'}]}};
-        if (url.endsWith('/alerts/donations')) return state.list;
+        if (url.includes('/alerts/donations')) return typeof state.list === 'function' ? state.list(url) : state.list;
         return {status: 404};
     });
     const service = createDonationAlerts({
@@ -233,4 +233,36 @@ test('restart: новый токен подключает заново, пуст
     da.service.restart();
     await da.env.clock.flush();
     assert.equal(da.statuses().at(-1), 'disconnected');
+});
+
+test('живой донат не сдвигает границу восстановления пропущенных', async () => {
+    const da = await connectedDa({list: [{id: 10}]});
+    let finish;
+    da.state.list = new Promise(resolve => { finish = resolve; });
+    da.service.restart();
+    await da.handshake();
+    da.push(12);
+    finish({status: 200, json: {data: [{id: 11, amount: 250}, {id: 12, amount: 100}]}});
+    await da.env.clock.flush();
+    assert.deepEqual(da.donations, [100, 250]);
+});
+
+test('другой канал DonationAlerts начинает с собственной истории', async () => {
+    const da = await connectedDa({list: [{id: 10}]});
+    da.state.oauth = {status: 200, json: {data: {id: 6, socket_connection_token: 'sock'}}};
+    da.state.list = {status: 200, json: {data: [{id: 100, amount: 500}]}};
+    da.service.restart();
+    await da.handshake();
+    assert.deepEqual(da.donations, []);
+});
+
+test('DonationAlerts восстанавливает несколько страниц до известного ID', async () => {
+    const da = await connectedDa({list: [{id: 20}]});
+    da.state.list = url => ({status: 200, json: {
+        meta: {last_page: 2},
+        data: url.endsWith('?page=2') ? [{id: 21, amount: 10}, {id: 20, amount: 5}] : [{id: 22, amount: 30}]
+    }});
+    da.service.restart();
+    await da.handshake();
+    assert.deepEqual(da.donations, [10, 30]);
 });

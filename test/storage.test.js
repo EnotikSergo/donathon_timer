@@ -37,3 +37,20 @@ test('удаление: true для существующего, false для о�
     assert.equal(removeFile(file), false);
     fs.rmSync(dir, {recursive: true, force: true});
 });
+
+test('обновление Boosty в очереди после выхода не возвращает удалённый токен', async t => {
+    const {createTokenStore} = require('../core/token_store');
+    const dir = tmpDir();
+    t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+    const store = createTokenStore({
+        tokensPath: path.join(dir, 'tokens.json'), isReady: () => true,
+        safeStorage: {
+            isAsyncEncryptionAvailable: async () => true,
+            encryptStringAsync: async s => Buffer.from(s),
+            decryptStringAsync: async b => ({result: b.toString()})
+        }
+    });
+    await store.update('boosty', 'old');
+    await Promise.all([store.remove('boosty'), store.update('boosty', 'late', 'old')]);
+    assert.deepEqual(await store.read(), {});
+});

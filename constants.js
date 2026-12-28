@@ -4,6 +4,7 @@ module.exports = Object.freeze({
     OVERLAY_PORT: 41701,
     OVERLAY_BASE_PATH: '/overlay',
 
+    DX_CLIENT_ID: '0548f2541db049ef',
     DA_CLIENT_ID: '21868',
     DA_REDIRECT_PORT: 41701,
 

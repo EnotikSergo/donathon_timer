@@ -1,5 +1,7 @@
 const {createBackoff, createIdSet, createStatusReporter, requestJson, defaultTimers} = require('./service_utils');
 
+const {credentials, dxHeaders} = require('./donatex_auth');
+
 const API_BASE = 'https://donatex.gg/api';
 const HUB_URL = API_BASE + '/public-donations-hub';
 const DONATIONS_URL = API_BASE + '/v1/donations';
@@ -39,7 +41,8 @@ function createDonateX(deps) {
 
     let lastProcessedTimestamp = 0;
     let processedIds = createIdSet(MAX_PROCESSED_IDS);
-    let stateLoaded = false;
+    let account = '';
+    let generation = 0;
 
     let session = null;
     let pollTimer = null;
@@ -47,34 +50,36 @@ function createDonateX(deps) {
     let authFailed = false;
     let stopped = true;
 
-    function loadState() {
-        if (stateLoaded) return;
-        stateLoaded = true;
+    function loadState(profile) {
+        const id = profile?.id ?? profile?.username;
+        if (!id) throw new Error('В профиле DonateX нет ID или имени');
+        account = String(id);
         let saved = {};
         try {
             saved = (stateStore && stateStore.load()) || {};
         } catch (e) {
             log.error('[DX] Не удалось прочитать состояние:', e);
         }
+        if (saved.account && saved.account !== account) saved = {};
         lastProcessedTimestamp = Number(saved.lastProcessedTimestamp);
         processedIds = createIdSet(MAX_PROCESSED_IDS, Array.isArray(saved.processedIds) ? saved.processedIds : []);
         if (!Number.isFinite(lastProcessedTimestamp) || lastProcessedTimestamp <= 0) {
             lastProcessedTimestamp = now();
-            persist();
         }
+        persist();
     }
 
     function persist() {
         if (!stateStore) return;
         try {
-            stateStore.save({lastProcessedTimestamp, processedIds: processedIds.toArray()});
+            stateStore.save({account, lastProcessedTimestamp, processedIds: processedIds.toArray()});
         } catch (e) {
             log.error('[DX] Не удалось сохранить состояние:', e);
         }
     }
 
     const request = (url, token = getToken()) => requestJson(fetchImpl, timers, url, {
-        headers: {'X-External-Token': token},
+        headers: dxHeaders(token),
         timeoutMs: API_TIMEOUT
     });
 
@@ -137,13 +142,13 @@ function createDonateX(deps) {
         onAuthInvalid();
     }
 
-    function processDonation(donation, source) {
+    function processDonation(donation, source, cutoff) {
         if (!donation || !donation.id) return;
         const id = String(donation.id);
         if (processedIds.has(id)) return;
 
         const ts = new Date(donation.timestamp).getTime();
-        if (source === 'backfill' && (!Number.isFinite(ts) || ts <= lastProcessedTimestamp)) return;
+        if (source === 'backfill' && (!Number.isFinite(ts) || ts < cutoff)) return;
 
         processedIds.add(id);
         if (Number.isFinite(ts) && ts > lastProcessedTimestamp) lastProcessedTimestamp = ts;
@@ -157,20 +162,29 @@ function createDonateX(deps) {
     }
 
     async function backfill() {
-        let res;
+        const gen = generation;
+        const cutoff = lastProcessedTimestamp;
+        const list = [];
+        const pages = new Set();
         try {
-            res = await request(`${DONATIONS_URL}?skip=0&take=${BACKFILL_TAKE}&sortOrder=NewestFirst`);
+            for (;;) {
+                const res = await request(`${DONATIONS_URL}?skip=${list.length}&take=${BACKFILL_TAKE}&sortOrder=NewestFirst`);
+                if (gen !== generation) return {ok: false};
+                if (res.status === 401 || res.status === 403) return {ok: false, auth: true};
+                if (res.status === 429) return {ok: false, retryAfter: res.retryAfter};
+                if (res.status !== 200 || !Array.isArray(res.json)) return {ok: false};
+                const items = res.json;
+                if (!items.length) break;
+                if (pages.has(items[0].id)) throw new Error('Повтор страницы DonateX');
+                pages.add(items[0].id);
+                list.push(...items);
+                if (items.length < BACKFILL_TAKE || items.some(d => Date.parse(d.timestamp) < cutoff)) break;
+            }
         } catch (e) {
             log.warn('[DX] Не удалось получить список донатов:', e.message);
             return {ok: false};
         }
-        if (res.status === 401 || res.status === 403) return {ok: false, auth: true};
-        if (res.status === 429) return {ok: false, retryAfter: res.retryAfter};
-        if (res.status !== 200 || !Array.isArray(res.json)) {
-            log.warn(`[DX] Список донатов: HTTP ${res.status}`);
-            return {ok: false};
-        }
-        for (const d of res.json.slice().reverse()) processDonation(d, 'backfill');
+        for (const d of list.reverse()) processDonation(d, 'backfill', cutoff);
         return {ok: true};
     }
 
@@ -178,13 +192,14 @@ function createDonateX(deps) {
         if (pollingMode) return;
         stopPolling();
         pollingMode = true;
+        const gen = generation;
         log.warn('[DX] Хаб не принял токен, донаты будут проверяться раз в 15 с');
 
         const tick = async () => {
             pollTimer = null;
             if (!pollingMode) return;
             const result = await backfill();
-            if (!pollingMode) return;
+            if (!pollingMode || gen !== generation) return;
             if (result.auth) return stopOnAuthError('HTTP 401/403 при опросе');
             status.set(result.ok ? 'connected' : 'error');
             const retryMs = Number.isFinite(result.retryAfter) && result.retryAfter > 0 ? result.retryAfter * 1000 : 0;
@@ -193,7 +208,7 @@ function createDonateX(deps) {
         tick();
     }
 
-    async function handleHubRejected(s) {
+    async function identify(s, rejected) {
         let profile;
         try {
             profile = await request(PROFILE_URL);
@@ -206,6 +221,12 @@ function createDonateX(deps) {
             return stopOnAuthError('HTTP ' + profile.status);
         }
         if (profile.status === 200) {
+            try {
+                loadState(profile.json);
+            } catch (e) {
+                return fail(s, e.message);
+            }
+            if (!rejected) return true;
             dropSession();
             return startPolling();
         }
@@ -253,7 +274,8 @@ function createDonateX(deps) {
     async function connect() {
         if (session || authFailed || pollingMode || stopped) return;
 
-        const token = getToken();
+        const raw = getToken();
+        const token = credentials(raw)?.accessToken || raw;
         if (!token) {
             status.set('disconnected');
             return;
@@ -279,13 +301,15 @@ function createDonateX(deps) {
         }
         if (!alive(s)) return;
 
-        if (neg.status === 401 || neg.status === 403) return handleHubRejected(s);
+        if (neg.status === 401 || neg.status === 403) return identify(s, true);
         if (neg.status === 429) {
             const retryMs = Number.isFinite(neg.retryAfter) && neg.retryAfter > 0 ? neg.retryAfter * 1000 : 0;
             return fail(s, 'negotiate: HTTP 429', retryMs);
         }
         if (neg.status !== 200 || !neg.json) return fail(s, 'negotiate: HTTP ' + neg.status);
 
+        if (!account && !(await identify(s, false))) return;
+        if (!alive(s)) return;
         const transports = Array.isArray(neg.json.availableTransports) ? neg.json.availableTransports : [];
         if (transports.length && !transports.some((t) => t.transport === 'WebSockets')) {
             return fail(s, 'сервер не поддерживает WebSocket');
@@ -334,13 +358,13 @@ function createDonateX(deps) {
     }
 
     function start() {
-        loadState();
         stopped = false;
         connect();
     }
 
     function restart() {
-        loadState();
+        generation++;
+        account = '';
         backoff.cancel();
         backoff.reset();
         stopPolling();
@@ -352,6 +376,7 @@ function createDonateX(deps) {
     }
 
     function stop() {
+        generation++;
         stopped = true;
         backoff.cancel();
         stopPolling();

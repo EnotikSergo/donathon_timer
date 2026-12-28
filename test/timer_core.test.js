@@ -21,6 +21,7 @@ function startCore({timerFile = null, stopwatchFile = null, settings = {}} = {})
     const core = createTimerCore({
         settings: store,
         storage: {
+            saveGoal: data => { files.goal = data; },
             loadTimer: () => files.timer,
             saveTimer: (v) => {
                 files.timer = v;
@@ -347,4 +348,46 @@ test('состояние: все поля и отправка только пр�
     await t.advance(1000);
     assert.ok(t.states.length >= count + 2);
     t.cleanup();
+});
+
+test('пауза: донат сразу попадает в сохранение', () => {
+    const t = startCore();
+    try {
+        t.core.addDonation(1000);
+        assert.equal(t.files.timer, '06:00:00');
+    } finally { t.cleanup(); }
+});
+
+test('снижение цены закрывает сбор и начисляет остаток один раз', () => {
+    const t = startCore();
+    try {
+        t.core.activateGoal(1);
+        t.core.addDonation(800);
+        t.store.update({baseRubPerHour: 500});
+        assert.equal(t.text(), '06:36:00');
+        assert.equal(t.core.getSnapshot().isGoalActive, false);
+        assert.equal(t.events.filter(e => e.type === 'goalSuccess').length, 1);
+    } finally { t.cleanup(); }
+});
+
+test('после финиша нельзя открыть сбор', () => {
+    const t = startCore();
+    try {
+        t.core.addTime(-18000);
+        assert.equal(t.core.activateGoal(1), false);
+        t.core.addDonation(1000);
+        assert.equal(t.events.some(e => e.type === 'goalSuccess'), false);
+    } finally { t.cleanup(); }
+});
+
+test('частичная оплата сохраняется сразу, при достижении цели сохранение снимается', () => {
+    const t = startCore();
+    try {
+        t.core.activateGoal(2);
+        t.core.addDonation(300);
+        assert.deepEqual(t.files.goal, {hours: 2, current: 300});
+        t.core.addDonation(1700);
+        assert.equal(t.files.goal, null);
+        assert.equal(t.files.timer, '07:00:00');
+    } finally { t.cleanup(); }
 });

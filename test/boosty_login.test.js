@@ -7,7 +7,7 @@ const AUTH = encodeURIComponent(JSON.stringify({accessToken: 'acc', refreshToken
 
 function setup() {
     const clock = createClock();
-    const ctx = {cookies: [], cleared: 0, windows: [], partitions: []};
+    const ctx = {cookies: [], cleared: 0, flushed: 0, windows: [], partitions: []};
 
     class FakeContents {
         constructor() {
@@ -66,9 +66,13 @@ function setup() {
         fromPartition: (name) => {
             ctx.partitions.push(name);
             return {
-                cookies: {get: async ({url}) => (url === 'https://boosty.to' ? ctx.cookies : [])},
+                cookies: {
+                    get: async ({url}) => (url === 'https://boosty.to' ? ctx.cookies : []),
+                    flushStore: async () => { ctx.flushed++; }
+                },
                 clearStorageData: async () => {
                     ctx.cleared++;
+                    ctx.cookies = [];
                 }
             };
         }
@@ -93,14 +97,14 @@ test('окно входа: отдельная сессия, безопасные
     await clock.flush();
     const win = ctx.windows[0];
     assert.equal(win.url, 'https://boosty.to/');
-    assert.deepEqual(win.opts.webPreferences, {partition: 'boosty-login', contextIsolation: true, nodeIntegration: false, sandbox: true});
-    assert.equal(ctx.partitions[0], 'boosty-login');
+    assert.deepEqual(win.opts.webPreferences, {partition: 'persist:boosty-login', contextIsolation: true, nodeIntegration: false, sandbox: true});
+    assert.equal(ctx.partitions[0], 'persist:boosty-login');
     assert.doesNotMatch(win.webContents.ua, /Electron|donathon/);
     assert.equal(login.isLoginContents(win.webContents), true);
-    assert.equal(ctx.cleared, 1);
+    assert.equal(ctx.cleared, 0);
 });
 
-test('после входа токен забирается из cookie, окно закрывается, сессия очищается', async () => {
+test('после входа окно закрывается, сохранённая сессия доступна повторно', async () => {
     const {clock, ctx, login} = setup();
     const result = login.open();
     await clock.advance(3000);
@@ -109,8 +113,36 @@ test('после входа токен забирается из cookie, окн�
     await clock.advance(1000);
     assert.equal(await result, `auth=${AUTH}; _clientId=dev-1`);
     assert.equal(ctx.windows[0].destroyed, true);
-    assert.equal(ctx.cleared, 2);
+    assert.equal(ctx.cleared, 0);
+    assert.equal(ctx.flushed, 1);
+    const again = login.open();
+    await clock.advance(1000);
+    assert.equal(await again, await result);
     assert.equal(login.isOpen(), false);
+});
+
+test('выход отменяет открытый вход и удаляет сессию Boosty', async () => {
+    const {clock, ctx, login} = setup();
+    const result = login.open();
+    await clock.flush();
+    ctx.cookies = [{name: 'auth', value: AUTH}, {name: '_clientId', value: 'dev'}];
+    await login.clear();
+    assert.equal(await result, null);
+    assert.equal(ctx.windows[0].destroyed, true);
+    assert.deepEqual(ctx.cookies, []);
+    assert.equal(ctx.cleared, 1);
+});
+
+test('просроченная сессия не закрывает окно до повторного входа', async () => {
+    const {clock, ctx, login} = setup();
+    login.open();
+    await clock.flush();
+    const old = JSON.stringify({accessToken: 'old', refreshToken: 'ref', expiresAt: 1});
+    ctx.cookies = [{name: 'auth', value: old}, {name: '_clientId', value: 'dev'}];
+    await clock.advance(2000);
+    assert.equal(login.isOpen(), true);
+    ctx.windows[0].close();
+    assert.equal(ctx.cleared, 0);
 });
 
 test('cookie без refresh-токена или без _clientId не принимаются', async () => {
@@ -154,7 +186,7 @@ test('всплывающие окна входа: только https, в той 
     assert.deepEqual(win.webContents.openHandler({url: 'http://evil.example/'}), {action: 'deny'});
     const allowed = win.webContents.openHandler({url: 'https://oauth.vk.com/authorize'});
     assert.equal(allowed.action, 'allow');
-    assert.equal(allowed.overrideBrowserWindowOptions.webPreferences.partition, 'boosty-login');
+    assert.equal(allowed.overrideBrowserWindowOptions.webPreferences.partition, 'persist:boosty-login');
     assert.equal(allowed.overrideBrowserWindowOptions.webPreferences.nodeIntegration, false);
 
     const child = {webContents: {setUserAgent() {}}, destroyed: false, isDestroyed() {

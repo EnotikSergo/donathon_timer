@@ -1,3 +1,5 @@
+const {requestJson, defaultTimers} = require('./service_utils');
+
 const API_URL = 'https://api.boosty.to';
 const REFRESH_MARGIN_MS = 60 * 1000;
 
@@ -90,7 +92,7 @@ function deserializeCredentials(stored) {
 
 const needsRefresh = (creds, now) => !!creds.expiresAt && creds.expiresAt - now < REFRESH_MARGIN_MS;
 
-async function refreshBoostyTokens(fetchImpl, creds, now = Date.now()) {
+async function refreshBoostyTokens(fetchImpl, creds, now = Date.now(), timers = defaultTimers) {
     if (!creds.deviceId) {
         const err = new Error('Нет _clientId — обновить токен нельзя');
         err.status = 401;
@@ -102,7 +104,7 @@ async function refreshBoostyTokens(fetchImpl, creds, now = Date.now()) {
         grant_type: 'refresh_token',
         refresh_token: creds.refreshToken
     }).toString();
-    const res = await fetchImpl(`${API_URL}/oauth/token/`, {
+    const res = await requestJson(fetchImpl, timers, `${API_URL}/oauth/token/`, {
         method: 'POST',
         headers: {
             'Authorization': `Bearer ${creds.accessToken}`,
@@ -110,11 +112,7 @@ async function refreshBoostyTokens(fetchImpl, creds, now = Date.now()) {
         },
         body
     });
-    let json = null;
-    try {
-        json = await res.json();
-    } catch {
-    }
+    const json = res.json;
     if (!res.ok || !json || !json.access_token || !json.refresh_token) {
         const err = new Error(`Не удалось обновить токен Boosty: HTTP ${res.status}`);
         err.status = res.status === 400 ? 401 : res.status;

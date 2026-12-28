@@ -26,7 +26,7 @@ function createDonationAlerts(deps) {
 
     const status = createStatusReporter(onStatus);
     const backoff = createBackoff({timers, random});
-    const processedIds = createIdSet(MAX_PROCESSED_IDS);
+    let processedIds = createIdSet(MAX_PROCESSED_IDS);
 
     let session = null;
     let channelName = '';
@@ -139,10 +139,16 @@ function createDonationAlerts(deps) {
     }
 
     async function backfill(s) {
-        let list;
+        const cutoff = lastSeenId;
+        const list = [];
         try {
-            const res = await api('/alerts/donations');
-            list = Array.isArray(res && res.data) ? res.data : [];
+            for (let page = 1; alive(s); page++) {
+                const res = await api(page === 1 ? '/alerts/donations' : '/alerts/donations?page=' + page);
+                const items = Array.isArray(res?.data) ? res.data : [];
+                list.push(...items);
+                if (cutoff === null || !items.length || items.some(d => Number(d.id) <= cutoff) ||
+                    !(page < Number(res.meta?.last_page))) break;
+            }
         } catch (e) {
             if (isAuthError(e)) {
                 if (!backfillUnavailableLogged) {
@@ -157,13 +163,13 @@ function createDonationAlerts(deps) {
         if (!alive(s)) return;
 
         const ids = list.map((d) => Number(d.id)).filter(Number.isFinite);
-        if (lastSeenId === null) {
-            lastSeenId = ids.length ? Math.max(...ids) : 0;
+        if (cutoff === null) {
+            lastSeenId = Math.max(lastSeenId || 0, ...ids);
             return;
         }
 
         const missed = list
-            .filter((d) => Number(d.id) > lastSeenId && !processedIds.has(d.id))
+            .filter((d) => Number(d.id) > cutoff && !processedIds.has(d.id))
             .sort((a, b) => Number(a.id) - Number(b.id));
         if (missed.length) log.log(`[DA] Досчитываются пропущенные донаты: ${missed.length}`);
         for (const d of missed) handleDonation(d);
@@ -230,7 +236,12 @@ function createDonationAlerts(deps) {
             const socketToken = profile && profile.data && profile.data.socket_connection_token;
             if (!userId || !socketToken) throw new Error('Нет id / socket_connection_token');
 
-            channelName = `$alerts:donation_${userId}`;
+            const channel = `$alerts:donation_${userId}`;
+            if (channel !== channelName) {
+                lastSeenId = null;
+                processedIds = createIdSet(MAX_PROCESSED_IDS);
+                channelName = channel;
+            }
 
             const ws = new WebSocketImpl(WS_URL);
             s.ws = ws;

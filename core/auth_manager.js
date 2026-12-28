@@ -12,7 +12,7 @@ const DA_REDIRECT_URI = `http://localhost:${DA_REDIRECT_PORT}/auth/da`;
 const DA_SCOPES = ['oauth-user-show', 'oauth-donation-subscribe', 'oauth-donation-index'];
 const DA_PROFILE_URL = 'https://www.donationalerts.com/api/v1/user/oauth';
 const DX_PROFILE_URL = 'https://donatex.gg/api/v1/user/me';
-const DX_SETTINGS_URL = 'https://donatex.gg/streamer/settings';
+const {createDxOAuth, dxHeaders} = require('./donations/donatex_auth');
 
 const LOGIN_TTL_MS = 10 * 60 * 1000;
 const EXPIRY_WARNING_MS = 7 * 24 * 60 * 60 * 1000;
@@ -33,6 +33,7 @@ function createAuthManager(deps) {
         boosty: {status: 'none', name: '', message: '', warning: ''}
     };
 
+    const dx = createDxOAuth(deps, patch => setAccount('donateX', patch), verify);
     let pendingLogin = null;
     let pendingTimer = null;
     const checkSeq = {donationAlerts: 0, donateX: 0, boosty: 0};
@@ -71,6 +72,7 @@ function createAuthManager(deps) {
         const all = await tokens.read();
         if (seq !== checkSeq[service]) return;
         const token = all[service];
+        if (service === 'donateX') dx.schedule(token);
 
         if (!token) {
             setAccount(service, {status: 'none', name: '', message: '', warning: ''});
@@ -80,7 +82,7 @@ function createAuthManager(deps) {
         if (service === 'boosty') {
             const creds = deserializeCredentials(token);
             if (!creds) {
-                setAccount('boosty', {status: 'invalid', name: '', message: 'Сохранённый токен Boosty повреждён. Вставьте новый.', warning: ''});
+                setAccount('boosty', {status: 'invalid', name: '', message: 'Сохранённый токен Boosty повреждён. Повторите вход.', warning: ''});
             } else if (accounts.boosty.status === 'none' || accounts.boosty.name !== creds.blog) {
                 setAccount('boosty', {status: 'checking', name: creds.blog, message: '', warning: ''});
             }
@@ -99,7 +101,7 @@ function createAuthManager(deps) {
         try {
             result = service === 'donationAlerts'
                 ? await httpGetJson(DA_PROFILE_URL, {'Authorization': `Bearer ${token}`})
-                : await httpGetJson(DX_PROFILE_URL, {'X-External-Token': token});
+                : await httpGetJson(DX_PROFILE_URL, dxHeaders(token));
         } catch (e) {
             result = {status: 0, error: e};
         }
@@ -122,7 +124,7 @@ function createAuthManager(deps) {
                 name: '',
                 message: service === 'donationAlerts'
                     ? 'Доступ отозван или токен недействителен. Запросите токен заново.'
-                    : 'Токен недействителен. Вставьте новый токен.',
+                    : 'Токен недействителен. Повторите вход в DonateX.',
                 warning: ''
             });
         } else {
@@ -144,6 +146,7 @@ function createAuthManager(deps) {
     }
 
     function isAuthPending(service) {
+        if (service === 'donateX') return dx.isPending();
         if (service !== 'donationAlerts' || !pendingLogin) return false;
         if (Date.now() > pendingLogin.until) {
             clearPending();
@@ -222,6 +225,7 @@ function createAuthManager(deps) {
     async function saveDxToken(rawToken) {
         const token = String(rawToken || '').trim();
         if (!token) return {ok: false, error: 'Вставьте токен.'};
+        if (token.startsWith('dx-oauth:')) return {ok: false, error: 'Используйте вход через браузер.'};
         if (token.length > MAX_TOKEN_LENGTH) return {ok: false, error: 'Слишком длинный токен.'};
 
         let result;
@@ -242,6 +246,7 @@ function createAuthManager(deps) {
             return {ok: false, error: 'Не удалось сохранить токен.'};
         }
 
+        dx.cancel();
         checkSeq.donateX++;
         if (result.status === 200) {
             setAccount('donateX', {status: 'ok', name: (result.json && result.json.username) || '', message: '', warning: ''});
@@ -253,6 +258,7 @@ function createAuthManager(deps) {
     }
 
     async function saveBoostyToken(rawToken, rawBlog) {
+        const seq = checkSeq.boosty;
         const blog = normalizeBlog(rawBlog);
         if (!blog) return {ok: false, error: 'Укажите блог: адрес вида boosty.to/имя или просто имя.'};
         if (String(rawToken || '').length > MAX_TOKEN_LENGTH * 4) return {ok: false, error: 'Слишком длинный текст.'};
@@ -278,6 +284,7 @@ function createAuthManager(deps) {
             if (result.status === 404) return {ok: false, error: `Блог «${blog}» не найден.`};
         }
 
+        if (seq !== checkSeq.boosty) return {ok: false, error: 'Вход отменён.'};
         try {
             await tokens.update('boosty', serializeCredentials(creds));
         } catch (e) {
@@ -303,7 +310,18 @@ function createAuthManager(deps) {
 
     async function logout(service) {
         if (!accounts[service]) return {ok: false, error: 'Неизвестный сервис.'};
-        if (!(await tokens.read())[service]) return {ok: false, error: 'Токен не сохранён.'};
+        if (service === 'boosty') {
+            checkSeq.boosty++;
+            try {
+                await deps.clearBoostySession();
+            } catch {
+                return {ok: false, error: 'Не удалось очистить сессию Boosty. Повторите выход.'};
+            }
+        }
+        if (!(await tokens.read())[service]) {
+            if (service === 'boosty' && accounts.boosty.status === 'none') return {ok: true};
+            return {ok: false, error: 'Токен не сохранён.'};
+        }
         try {
             await tokens.remove(service);
             const allMeta = meta.read();
@@ -316,14 +334,11 @@ function createAuthManager(deps) {
             return {ok: false, error: 'Не удалось удалить токен.'};
         }
         if (service === 'donationAlerts') clearPending();
+        if (service === 'donateX') dx.cancel();
         checkSeq[service]++;
         setAccount(service, {status: 'none', name: '', message: '', warning: ''});
         onTokensChanged();
         return {ok: true};
-    }
-
-    function openDxSettings() {
-        openExternal(DX_SETTINGS_URL);
     }
 
     function init() {
@@ -334,7 +349,7 @@ function createAuthManager(deps) {
 
     return {
         getAccounts, init, verify, isAuthPending, startDaLogin, handleDaCallback,
-        saveDxToken, saveBoostyToken, reportServiceStatus, logout, openDxSettings
+        saveDxToken, saveBoostyToken, reportServiceStatus, logout, startDxLogin: dx.start, handleDxCallback: dx.callback
     };
 }
 

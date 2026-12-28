@@ -357,3 +357,87 @@ test('одновременные опрос и проверка обновляю
     assert.equal(b.ctx.refreshCalls, 1);
     assert.equal(b.statuses.at(-1), 'connected');
 });
+
+test('первый вход после запуска не начисляет прошлые события', async () => {
+    const b = createBoostyEnv({creds: null, since: 0, donations: [donation(8, 500, 10)]});
+    b.service.start();
+    await b.env.clock.advance(60000);
+    b.ctx.stored = serializeCredentials({...AUTH_JSON, deviceId: 'd', blog: 'niki'});
+    b.service.restart();
+    await b.env.clock.flush();
+    assert.deepEqual(b.donations, []);
+});
+
+test('выход во время refresh не восстанавливает токен', async () => {
+    const b = createBoostyEnv({creds: {...AUTH_JSON, deviceId: 'd', blog: 'niki', expiresAt: START_TIME - 1}});
+    b.service.start();
+    b.ctx.stored = '';
+    b.service.restart();
+    await b.env.clock.flush();
+    assert.equal(b.ctx.stored, '');
+    assert.equal(b.ctx.saved.length, 0);
+});
+
+test('смена блога изолирует обработанные ID', async () => {
+    const b = createBoostyEnv({donations: [donation(1, 200, 1)]});
+    b.service.start();
+    await b.env.clock.flush();
+    b.ctx.stored = serializeCredentials({...AUTH_JSON, deviceId: 'd', blog: 'other'});
+    b.service.restart();
+    await b.env.clock.flush();
+    assert.equal(b.donations.length, 2);
+});
+
+test('refresh прерывается по таймауту', async () => {
+    const {clock, deps} = createServiceEnv();
+    const pending = refreshBoostyTokens((url, {signal}) => new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('timeout')));
+    }), {deviceId: 'd'}, START_TIME, deps.timers);
+    const check = assert.rejects(pending, /timeout/);
+    await clock.advance(9000);
+    await check;
+});
+
+test('Boosty: читаются следующие страницы донатов и подписок', async () => {
+    const b = createBoostyEnv({overrides: {
+        donations: url => {
+            const next = new URL(url).searchParams.get('offset') === 'cursor';
+            return {status: 200, json: {data: {donationsSales: [donation(next ? 1 : 2, next ? 10 : 20)]},
+                extra: {offset: next ? '' : 'cursor', total: 2}}};
+        },
+        events: url => {
+            const next = new URL(url).searchParams.get('offset') === '1';
+            return {status: 200, json: {data: [event('subscribe', next ? 11 : 12)], extra: {isLast: next}}};
+        }
+    }});
+    b.service.start();
+    await b.env.clock.flush();
+    assert.deepEqual(b.donations.map(([amount]) => amount).sort((a, b) => a - b), [10, 20, 300, 1500]);
+});
+
+test('после выхода старый since не включает донаты до нового входа', async () => {
+    const b = createBoostyEnv();
+    b.service.start();
+    await b.env.clock.flush();
+    const saved = b.ctx.stored;
+    b.ctx.stored = '';
+    b.service.restart();
+    await b.env.clock.advance(20000);
+    b.ctx.api.donations.json.data.donationsSales = [donation(3, 500, 10), donation(4, 100, 21)];
+    b.ctx.stored = saved;
+    b.service.restart();
+    await b.env.clock.flush();
+    assert.deepEqual(b.donations, [[100, 'donation']]);
+});
+
+test('выход во время загрузки донатов отбрасывает запоздалый ответ', async () => {
+    let finish;
+    const b = createBoostyEnv({overrides: {donations: () => new Promise(resolve => { finish = resolve; })}});
+    b.service.start();
+    await b.env.clock.flush();
+    b.ctx.stored = '';
+    b.service.restart();
+    finish({status: 200, json: {data: [donation(4, 50)]}});
+    await b.env.clock.flush();
+    assert.deepEqual(b.donations, []);
+});

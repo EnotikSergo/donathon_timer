@@ -28,8 +28,8 @@ function createTokenStore({tokensPath, metaPath, safeStorage, isReady}) {
         }
     }
 
-    async function readFile() {
-        const raw = readTextFile(tokensPath);
+    async function readFile(file = tokensPath) {
+        const raw = readTextFile(file);
         if (raw === null) return {tokens: {}, encrypted: false, shouldReEncrypt: false};
 
         const parsed = JSON.parse(raw);
@@ -43,13 +43,12 @@ function createTokenStore({tokensPath, metaPath, safeStorage, isReady}) {
 
     async function write(all) {
         const tokens = pickKnownTokens(all);
-        const payload = await canEncrypt()
-            ? {
-                version: 1,
-                encrypted: true,
-                data: (await safeStorage.encryptStringAsync(JSON.stringify(tokens))).toString('base64')
-            }
-            : tokens;
+        if (!await canEncrypt()) throw new Error('Без шифрования запись токенов запрещена');
+        const payload = {
+            version: 1,
+            encrypted: true,
+            data: (await safeStorage.encryptStringAsync(JSON.stringify(tokens))).toString('base64')
+        };
         writeFileAtomic(tokensPath, JSON.stringify(payload, null, 2));
     }
 
@@ -64,11 +63,13 @@ function createTokenStore({tokensPath, metaPath, safeStorage, isReady}) {
         });
     }
 
-    function update(service, token) {
+    function update(service, token, expected) {
         return serialized(async () => {
             const {tokens} = await readFile();
+            if (expected !== undefined && tokens[service] !== expected) return false;
             tokens[service] = token;
             await write(tokens);
+            return true;
         });
     }
 
@@ -76,6 +77,14 @@ function createTokenStore({tokensPath, metaPath, safeStorage, isReady}) {
         return serialized(async () => {
             const {tokens} = await readFile();
             delete tokens[service];
+            await write(tokens);
+        });
+    }
+
+    function importLegacy(file) {
+        return serialized(async () => {
+            if (fs.existsSync(tokensPath) || !fs.existsSync(file)) return;
+            const {tokens} = await readFile(file);
             await write(tokens);
         });
     }
@@ -109,7 +118,7 @@ function createTokenStore({tokensPath, metaPath, safeStorage, isReady}) {
         writeFileAtomic(metaPath, JSON.stringify(data, null, 2));
     }
 
-    return {read, update, remove, upgradeEncryption, readMeta, writeMeta};
+    return {read, update, remove, importLegacy, upgradeEncryption, readMeta, writeMeta};
 }
 
 module.exports = {createTokenStore, AUTH_SERVICES};

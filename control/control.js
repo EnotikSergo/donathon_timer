@@ -10,11 +10,9 @@ const goalHoursInput = document.getElementById('goalHoursInput');
 const goalToggleBtn = document.getElementById('goalToggleBtn');
 const dynamicPriceStepInput = document.getElementById('dynamicPriceStepInput');
 const serviceSelect = document.getElementById('serviceSelect');
-const tokenInput = document.getElementById('tokenInput');
 const boostyBlogRow = document.getElementById('boostyBlogRow');
 const boostyBlogInput = document.getElementById('boostyBlogInput');
 const requestTokenBtn = document.getElementById('requestTokenBtn');
-const applyTokenBtn = document.getElementById('applyTokenBtn');
 const logoutBtn = document.getElementById('logoutBtn');
 const boostyCheckBtn = document.getElementById('boostyCheckBtn');
 const tokenStatus = document.getElementById('tokenStatus');
@@ -32,7 +30,8 @@ goalToggleBtn.addEventListener('click', () => {
     }
 });
 
-ipcRenderer.on('goal:status', (_e, active) => {
+ipcRenderer.on('goal:status', (_e, active, hours) => {
+    if (active && hours) goalHoursInput.value = hours;
     isGoalActiveLocal = active;
     if (active) {
         goalToggleBtn.innerText = 'Остановить сбор';
@@ -153,7 +152,7 @@ function accountStatusText(service) {
     const a = accounts && accounts[service];
     if (!a) return null;
 
-    if (service === 'donationAlerts' && a.loginPending) {
+    if (a.loginPending) {
         return {text: 'Ожидание входа в браузере…', kind: 'warning'};
     }
     switch (a.status) {
@@ -187,11 +186,6 @@ function setLocalStatus(text, kind) {
 }
 
 const SERVICE_NAMES = {donationAlerts: 'DonationAlerts', donateX: 'DonateX', boosty: 'Boosty'};
-const TOKEN_PLACEHOLDERS = {
-    donationAlerts: 'Вставьте токен сюда',
-    donateX: 'Вставьте токен сюда',
-    boosty: 'Значение Cookie с boosty.to'
-};
 
 function storedBoostyBlog() {
     try {
@@ -204,7 +198,7 @@ function storedBoostyBlog() {
 function updateLogoutButton() {
     const service = serviceSelect.value;
     logoutBtn.textContent = `Выйти из ${SERVICE_NAMES[service] || 'сервиса'}`;
-    logoutBtn.disabled = !authTokens[service];
+    logoutBtn.disabled = service !== 'boosty' && !authTokens[service];
     boostyCheckBtn.hidden = service !== 'boosty';
     boostyCheckBtn.disabled = !authTokens.boosty;
 }
@@ -249,11 +243,8 @@ function formatBoostyInspection(r) {
     return lines.join('\n');
 }
 
-function fillTokenField() {
-    if (!serviceSelect || !tokenInput) return;
+function updateServicePanel() {
     const service = serviceSelect.value;
-    tokenInput.value = authTokens[service] || '';
-    tokenInput.placeholder = TOKEN_PLACEHOLDERS[service] || '';
     boostyBlogRow.hidden = service !== 'boosty';
     if (service === 'boosty' && authTokens.boosty) boostyBlogInput.value = storedBoostyBlog();
     localStatus = null;
@@ -264,14 +255,14 @@ function fillTokenField() {
 async function loadAuthTokens() {
     try {
         authTokens = await ipcRenderer.invoke('auth-tokens:get');
-        fillTokenField();
+        updateServicePanel();
     } catch (e) {
         console.error('[auth] Не удалось загрузить токены:', e);
         setLocalStatus('Не удалось загрузить токены', 'error');
     }
 }
 
-serviceSelect.addEventListener('change', fillTokenField);
+serviceSelect.addEventListener('change', updateServicePanel);
 
 requestTokenBtn.addEventListener('click', async () => {
     if (serviceSelect.value === 'donationAlerts') {
@@ -295,47 +286,10 @@ requestTokenBtn.addEventListener('click', async () => {
             requestTokenBtn.disabled = false;
         }
     } else {
-        ipcRenderer.send('auth:dx-open-settings');
-        setLocalStatus('Открыта страница сервиса. Токен: Настройки → API и доступ', 'info');
-    }
-});
-
-applyTokenBtn.addEventListener('click', async () => {
-    const service = serviceSelect.value;
-    const token = tokenInput.value.trim();
-
-    if (service === 'donationAlerts') {
-        setLocalStatus('Токен DonationAlerts применяется автоматически после входа через «Запросить токен»', 'info');
-        return;
-    }
-
-    if (!token) {
-        setLocalStatus('Введите токен', 'error');
-        return;
-    }
-
-    if (service === 'boosty' && !boostyBlogInput.value.trim()) {
-        setLocalStatus('Укажите блог Boosty', 'error');
-        return;
-    }
-
-    applyTokenBtn.disabled = true;
-    setLocalStatus('Проверка токена…', 'info');
-    try {
-        const result = service === 'boosty'
-            ? await ipcRenderer.invoke('auth:boosty-save', {token, blog: boostyBlogInput.value.trim()})
-            : await ipcRenderer.invoke('auth:dx-save', token);
-        if (result && result.ok) {
-            if (service !== 'boosty') authTokens[service] = token;
-            setLocalStatus('');
-        } else {
-            setLocalStatus((result && result.error) || 'Ошибка сохранения', 'error');
-        }
-    } catch (e) {
-        console.error('[auth] Ошибка сохранения:', e);
-        setLocalStatus('Ошибка сохранения', 'error');
-    } finally {
-        applyTokenBtn.disabled = false;
+        setLocalStatus('');
+        const result = await ipcRenderer.invoke('auth:dx-login');
+        if (serviceSelect.value !== 'donateX') return;
+        if (!result.ok) setLocalStatus(result.error, 'error');
     }
 });
 
@@ -360,17 +314,16 @@ boostyCheckBtn.addEventListener('click', async () => {
 
 logoutBtn.addEventListener('click', async () => {
     const service = serviceSelect.value;
-    if (!authTokens[service]) return;
+    if (service !== 'boosty' && !authTokens[service]) return;
 
     logoutBtn.disabled = true;
     try {
         const result = await ipcRenderer.invoke('auth:logout', service);
         if (result && result.ok) {
             authTokens[service] = '';
-            tokenInput.value = '';
             setLocalStatus(service === 'donationAlerts'
                 ? 'Токен удалён. Полностью отозвать доступ можно в настройках DonationAlerts'
-                : 'Токен удалён из программы', 'info');
+                : service === 'boosty' ? 'Сессия Boosty очищена' : 'Токен удалён из программы', 'info');
         } else {
             setLocalStatus((result && result.error) || 'Не удалось выйти', 'error');
         }
@@ -387,7 +340,6 @@ ipcRenderer.on('auth-tokens:changed', (_e, tokens) => {
     authTokens = tokens || {};
     const service = serviceSelect.value;
     if ((previous[service] || '') !== (authTokens[service] || '')) {
-        tokenInput.value = authTokens[service] || '';
         if (service === 'boosty' && authTokens.boosty) boostyBlogInput.value = storedBoostyBlog();
     }
     if (service === 'donationAlerts' && authTokens.donationAlerts && previous.donationAlerts !== authTokens.donationAlerts) {

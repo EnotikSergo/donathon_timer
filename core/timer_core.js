@@ -149,7 +149,10 @@ function createTimerCore(deps) {
         const next = computeRubPerHour(settings, tier);
         if (next === rublesPerHour) return;
         rublesPerHour = next;
-        if (goal.active) goal.target = goal.hours * rublesPerHour;
+        if (goal.active) {
+            goal.target = goal.hours * rublesPerHour;
+            if (goal.current >= goal.target) succeedGoal(goal.current - goal.target);
+        }
     }
 
     function setMaxTimerTier(tier) {
@@ -196,9 +199,18 @@ function createTimerCore(deps) {
         }, delay);
     }
 
+    function saveGoal() {
+        try {
+            storage?.saveGoal?.(goal.active ? {hours: goal.hours, current: goal.current} : null);
+        } catch (e) {
+            log.error('[timer] Не удалось сохранить сбор:', e);
+        }
+    }
+
     function closeGoal() {
         if (!goal.active) return;
         goal.active = false;
+        saveGoal();
         try {
             onGoalChange(false);
         } catch (e) {
@@ -214,6 +226,7 @@ function createTimerCore(deps) {
         emit({type: 'addTime', seconds});
         checkTiers();
         tick();
+        saveTimerFiles();
         return true;
     }
 
@@ -330,34 +343,29 @@ function createTimerCore(deps) {
             return;
         }
 
-        const remainingToFill = goal.target - goal.current;
-        if (amount <= remainingToFill) {
-            goal.current += amount;
-            if (goal.current >= goal.target) succeedGoal();
-            else publish();
-            return;
-        }
-
-        const excess = amount - remainingToFill;
-        goal.current = goal.target;
-        succeedGoal();
-        addTime(excess * secondsPerRub());
+        goal.current += amount;
+        if (goal.current >= goal.target) return succeedGoal(goal.current - goal.target);
+        saveGoal();
+        publish();
     }
 
-    function succeedGoal() {
+    function succeedGoal(excess) {
+        goal.current = goal.target;
         emit({type: 'goalSuccess'});
         const hours = goal.hours;
         closeGoal();
         if (!addTime(hours * 3600)) publish();
+        if (excess > 0) addTime(excess * secondsPerRub());
     }
 
     function activateGoal(hours) {
         const h = Number(hours);
-        if (!(h > 0)) return false;
+        if (ended || goal.active || !Number.isFinite(h) || h <= 0) return false;
         goal.active = true;
         goal.hours = h;
         goal.target = h * rublesPerHour;
         goal.current = 0;
+        saveGoal();
         try {
             onGoalChange(true);
         } catch (e) {
@@ -397,6 +405,11 @@ function createTimerCore(deps) {
         } catch (e) {
             log.error('[timer] Ошибка чтения файла секундомера:', e);
         }
+        const savedGoal = storage?.loadGoal?.();
+        if (savedGoal && Number.isFinite(savedGoal.hours) && savedGoal.hours > 0 &&
+            Number.isFinite(savedGoal.current) && savedGoal.current >= 0 && remainingBase > 0) {
+            Object.assign(goal, {active: true, hours: savedGoal.hours, current: savedGoal.current});
+        }
         since = now();
         stopwatchSince = since;
         lastSavedTimer = formatRemaining(remainingBase);
@@ -432,6 +445,7 @@ function createTimerCore(deps) {
         activateGoal,
         deactivateGoal,
         getSnapshot: snapshot,
+        getGoal: () => ({...goal}),
         getRublesPerHour: () => rublesPerHour,
         debug: () => ({
             remainingMs: remainingAt(now()),

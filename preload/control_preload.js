@@ -5,8 +5,7 @@ const INVOKE_CHANNELS = new Set([
     'auth-tokens:get',
     'accounts:get',
     'auth:da-login',
-    'auth:dx-save',
-    'auth:boosty-save',
+    'auth:dx-login',
     'auth:boosty-login',
     'boosty:inspect',
     'auth:logout',
@@ -17,8 +16,7 @@ const SEND_CHANNELS = new Set([
     'settings:set',
     'control:toggle',
     'goal:activate',
-    'goal:deactivate',
-    'auth:dx-open-settings'
+    'goal:deactivate'
 ]);
 
 const RECEIVE_CHANNELS = new Set([

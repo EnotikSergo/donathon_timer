@@ -49,7 +49,7 @@ function launch(appCtx) {
             this.events = {};
             this.loadListeners = [];
             this.webContents = {
-                send: (channel, data) => this.sent.push([channel, data === undefined ? undefined : JSON.parse(JSON.stringify(data))]),
+                send: (channel, ...args) => this.sent.push([channel, ...JSON.parse(JSON.stringify(args))]),
                 once: (event, fn) => {
                     if (event === 'did-finish-load') this.loadListeners.push(fn);
                 },
@@ -71,8 +71,11 @@ function launch(appCtx) {
         }
 
         isVisible() {
-            return false;
+            return !!this.visible;
         }
+
+        show() { this.visible = true; }
+        hide() { this.visible = false; }
 
         isMinimized() {
             return false;
@@ -85,6 +88,9 @@ function launch(appCtx) {
         }
 
         close() {
+            let prevented = false;
+            this.events.close?.({preventDefault: () => { prevented = true; }});
+            if (prevented) return;
             this.destroyed = true;
             if (this.events.closed) this.events.closed();
         }
@@ -101,6 +107,7 @@ function launch(appCtx) {
             },
             quit: () => quitCalls++
         },
+        dialog: {showErrorBox: (...args) => { appCtx.error = args.join(' '); }},
         BrowserWindow,
         ipcMain: {
             handle: (channel, fn) => {
@@ -219,7 +226,7 @@ async function withApp(options, fn) {
     }
 }
 
-test('перенос старых сохранений: копируются один раз, старые файлы не трогаются', () => withApp({legacy: {
+test('перенос старых сохранений: копируются один раз, старые файлы не трогаются', () => withApp({encryption: true, legacy: {
     'settings.json': '{"baseRubPerHour":1200}',
     'auth_tokens.json': '{"donationAlerts":"da","trula":"old"}',
     'timer_value.txt': '03:00:00',
@@ -227,11 +234,12 @@ test('перенос старых сохранений: копируются о�
 }}, async (appCtx) => {
     const main = launch(appCtx);
     await main.ready();
+    assert.equal(JSON.parse(main.file('auth_tokens.json')).encrypted, true);
     assert.equal(main.file('timer_value.txt'), '03:00:00');
     assert.equal((await main.invoke('timer:get-state')).remaining, '03:00:00');
     assert.deepEqual(await main.invoke('auth-tokens:get'), {donationAlerts: 'da'});
     assert.equal((await main.invoke('settings:get')).baseRubPerHour, 1200);
-    assert.deepEqual(JSON.parse(main.file('migration.json')).copied, ['settings.json', 'auth_tokens.json', 'timer_value.txt', 'stopwatch_save.txt']);
+    assert.deepEqual(JSON.parse(main.file('migration.json')).copied, ['settings.json', 'timer_value.txt', 'stopwatch_save.txt', 'auth_tokens.json']);
     assert.equal(fs.readFileSync(path.join(appCtx.appDir, 'saves', 'timer_value.txt'), 'utf8'), '03:00:00');
     main.unload();
 
@@ -488,4 +496,74 @@ test('при выходе сохраняются таймер и настрой�
     main.unload();
     assert.equal(main.file('timer_value.txt'), '05:01:00');
     assert.equal(JSON.parse(main.file('settings.json')).baseRubPerHour, 1500);
+}));
+
+test('при перезапуске сбор и часы возвращаются в панель, отмена сохраняется', () => withApp({saves: {
+    'goal.json': '{"hours":2,"current":800}'
+}}, async ctx => {
+    const main = launch(ctx);
+    await main.ready();
+    await main.loadWindows();
+    assert.equal(main.invoke('timer:get-state').goalPercentage, 40);
+    assert.ok(main.windows[1].sent.some(([key, active, hours]) => key === 'goal:status' && active && hours === 2));
+    main.send('goal:deactivate');
+    assert.equal(main.file('goal.json'), null);
+    main.send('goal:activate', {hours: 3});
+    assert.equal(JSON.parse(main.file('goal.json')).hours, 3);
+}));
+
+test('Alt+F4 скрывает панель, O открывает её, закрытие таймера завершает оба окна', () => withApp({}, async ctx => {
+    const main = launch(ctx);
+    await main.ready();
+    const [timer, panel] = main.windows;
+    assert.equal(panel.opts.parent, timer);
+    assert.ok(!panel.opts.alwaysOnTop);
+    main.send('control:toggle');
+    panel.close();
+    assert.equal(panel.isDestroyed(), false);
+    assert.equal(panel.isVisible(), false);
+    main.send('control:toggle');
+    assert.equal(panel.isVisible(), true);
+    timer.close();
+    assert.equal(panel.isDestroyed(), true);
+}));
+
+test('без шифрования новый секрет не записывается', () => withApp({}, async ctx => {
+    const main = launch(ctx);
+    await main.ready();
+    assert.equal((await main.invoke('auth:dx-save', 'example')).ok, false);
+    assert.equal(main.file('auth_tokens.json'), null);
+}));
+
+test('ошибка порта видна пользователю', () => withApp({}, async ctx => {
+    const main = launch(ctx);
+    await main.ready();
+    main.overlay.started[0].onError({code: 'EADDRINUSE'});
+    assert.match(ctx.error, /41701/);
+    assert.match(ctx.error, /DonationAlerts/);
+}));
+
+test('без шифрования старый токен не копируется, после восстановления перенос повторяется', () =>
+    withApp({legacy: {'auth_tokens.json': '{"donateX":"old"}'}}, async ctx => {
+        const first = launch(ctx);
+        await first.ready();
+        assert.equal(first.file('auth_tokens.json'), null);
+        first.unload();
+        ctx.encryption = true;
+        const second = launch(ctx);
+        await second.ready();
+        assert.equal(JSON.parse(second.file('auth_tokens.json')).encrypted, true);
+        assert.equal((await second.invoke('auth-tokens:get')).donateX, 'old');
+    }));
+
+test('DonateX: окно управления получает только признак входа через OAuth', () => withApp({
+    encryption: true, saves: {'auth_tokens.json': JSON.stringify({donateX: 'dx-oauth:' + JSON.stringify({
+        accessToken: 'access', refreshToken: 'refresh', expiresAt: Date.now() + 3600000, clientId: 'public'
+    })})}
+}, async ctx => {
+    const main = launch(ctx);
+    await main.ready();
+    assert.deepEqual(await main.invoke('auth-tokens:get'), {donateX: true});
+    assert.equal(typeof main.handlers['auth:dx-login'], 'function');
+    assert.equal((await main.invoke('auth:logout', 'donateX')).ok, true);
 }));

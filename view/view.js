@@ -186,7 +186,7 @@
         el.price.addEventListener('wheel', (e) => {
             e.preventDefault();
             const size = Math.max(MIN_PRICE_FONT_SIZE, currentFontSize() + (e.deltaY < 0 ? PRICE_FONT_STEP : -PRICE_FONT_STEP));
-            const rounded = Math.round(size * 10) / 10;
+            const rounded = Math.min(20, Math.round(size * 10) / 10);
             el.price.style.fontSize = `${rounded}rem`;
             saveLabel({fontSize: rounded});
         }, {passive: false});

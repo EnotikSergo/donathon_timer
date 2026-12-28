@@ -6,7 +6,7 @@ beforeEach((t) => {
     for (const method of ['log', 'warn', 'error']) t.mock.method(console, method, () => {});
 });
 
-function setup({port = 41701, da = {status: 200, json: {data: {name: 'StreamerDA'}}}, dx = {status: 200, json: {username: 'StreamerDX'}}} = {}) {
+function setup({dxClientId = '', fetch, timers, now, port = 41701, da = {status: 200, json: {data: {name: 'StreamerDA'}}}, dx = {status: 200, json: {username: 'StreamerDX'}}} = {}) {
     const ctx = {
         store: {},
         meta: {},
@@ -16,6 +16,8 @@ function setup({port = 41701, da = {status: 200, json: {data: {name: 'StreamerDA
         api: {da, dx, boosty: {status: 200, json: {data: []}}}
     };
     ctx.manager = createAuthManager({
+        clearBoostySession: async () => { ctx.sessionCleared = true; },
+        dxClientId, fetch, timers, now,
         tokens: {
             read: () => ({...ctx.store}),
             update: (service, token) => {
@@ -224,6 +226,7 @@ test('Boosty: верный токен сохраняется вместе с б�
     assert.equal(ctx.manager.getAccounts().boosty.status, 'invalid');
 
     assert.equal((await ctx.manager.logout('boosty')).ok, true);
+    assert.equal(ctx.sessionCleared, true);
     assert.equal(ctx.store.boosty, undefined);
     assert.equal(ctx.manager.getAccounts().boosty.status, 'none');
 });
@@ -233,4 +236,50 @@ test('Boosty: просроченный токен сохраняется без 
     const expired = `auth=${encodeURIComponent(JSON.stringify({accessToken: 'a', refreshToken: 'r', expiresAt: 1000}))}; _clientId=d`;
     assert.deepEqual(await ctx.manager.saveBoostyToken(expired, 'niki'), {ok: true});
     assert.equal(ctx.calls.length, 0);
+});
+
+test('DonateX без client_id сообщает об ошибке настройки', async () => {
+    const ctx = setup();
+    const result = await ctx.manager.startDxLogin();
+    assert.equal(result.ok, false);
+    assert.match(result.error, /client_id/);
+    assert.deepEqual(ctx.opened, []);
+});
+
+test('DonateX PKCE: одноразовый вход, проверка state, смена пары и остановка при выходе', async () => {
+    const {createServiceEnv} = require('./helpers/fake_env');
+    const {createHash} = require('crypto');
+    const env = createServiceEnv();
+    const forms = [];
+    env.onFetch((url, opts) => {
+        assert.equal(url, 'https://donatex.gg/api/connect/token');
+        forms.push(new URLSearchParams(opts.body));
+        return {status: 200, json: {access_token: 'access' + forms.length, refresh_token: 'refresh' + forms.length, expires_in: 3600}};
+    });
+    const ctx = setup({...env.deps, dxClientId: 'public-client'});
+    const m = ctx.manager;
+    assert.equal((await m.startDxLogin()).ok, true);
+    const url = new URL(ctx.opened[0]);
+    assert.equal(url.pathname, '/api/connect/authorize');
+    const q = url.searchParams;
+    assert.equal(q.get('redirect_uri'), 'http://127.0.0.1:41701/auth/dx');
+    assert.equal(q.get('client_id'), 'public-client');
+    assert.equal(q.get('code_challenge_method'), 'S256');
+    assert.match(q.get('scope'), /donations.subscribe/);
+    assert.doesNotMatch(q.get('scope'), /write/);
+    assert.equal((await m.handleDxCallback({code: 'c'})).ok, false);
+    assert.equal(forms.length, 0);
+    const payload = {code: 'c', state: q.get('state')};
+    assert.equal((await m.handleDxCallback(payload)).ok, true);
+    assert.equal((await m.handleDxCallback(payload)).ok, false);
+    assert.equal(forms[0].get('code'), 'c');
+    assert.equal(createHash('sha256').update(forms[0].get('code_verifier')).digest('base64url'), q.get('code_challenge'));
+    await env.clock.advance(3550000);
+    assert.equal(forms[1].get('refresh_token'), 'refresh1');
+    assert.match(ctx.store.donateX, /refresh2/);
+    assert.deepEqual(ctx.calls.at(-1)[1], {Authorization: 'Bearer access2'});
+    await m.logout('donateX');
+    await env.clock.advance(3700000);
+    assert.equal(forms.length, 2);
+    assert.equal(ctx.store.donateX, undefined);
 });

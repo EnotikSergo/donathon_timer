@@ -2,7 +2,7 @@ const {parseBoostyCredentials} = require('./donations/boosty_auth');
 
 const LOGIN_URL = 'https://boosty.to/';
 const COOKIE_URL = 'https://boosty.to';
-const PARTITION = 'boosty-login';
+const PARTITION = 'persist:boosty-login';
 const POLL_INTERVAL_MS = 1000;
 const LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -32,7 +32,8 @@ function createBoostyLogin({BrowserWindow, session, getParent = () => null, user
         if (!auth || !clientId) return null;
         const header = `auth=${auth.value}; _clientId=${clientId.value}`;
         const creds = parseBoostyCredentials(header);
-        return creds && creds.deviceId ? header : null;
+        if (!creds?.deviceId || (creds.expiresAt && creds.expiresAt <= Date.now())) return null;
+        return header;
     }
 
     function open() {
@@ -58,19 +59,20 @@ function createBoostyLogin({BrowserWindow, session, getParent = () => null, user
                     if (w && !w.isDestroyed()) w.close();
                 }
                 try {
-                    await ses.clearStorageData();
+                    if (result) await ses.cookies.flushStore();
                 } catch {
+                    console.warn('[Boosty] Не удалось записать сессию на диск');
                 }
                 active = null;
-                resolve(result);
+                resolve(state.cancelled ? null : result);
             };
 
-            const start = async () => {
-                try {
-                    await ses.clearStorageData();
-                } catch {
-                }
+            state.cancel = () => {
+                state.cancelled = true;
+                finish(null);
+            };
 
+            const start = () => {
                 const win = new BrowserWindow({
                     width: 1100,
                     height: 780,
@@ -114,7 +116,18 @@ function createBoostyLogin({BrowserWindow, session, getParent = () => null, user
         return state.promise;
     }
 
-    return {open, isLoginContents, isOpen: () => active !== null};
+    async function clear() {
+        const current = active;
+        if (current) {
+            current.cancel();
+            await current.promise;
+        }
+        const ses = session.fromPartition(PARTITION);
+        await ses.clearStorageData();
+        await ses.cookies.flushStore();
+    }
+
+    return {open, clear, isLoginContents, isOpen: () => active !== null};
 }
 
 module.exports = {createBoostyLogin, browserUserAgent, BOOSTY_LOGIN_PARTITION: PARTITION};

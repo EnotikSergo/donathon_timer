@@ -1,9 +1,10 @@
-const {app, BrowserWindow, ipcMain, shell, safeStorage, net, session} = require('electron');
+const {app, BrowserWindow, ipcMain, shell, safeStorage, net, session, dialog} = require('electron');
 const fs = require('fs');
 const path = require('path');
 const C = require('./constants');
 const {handleSquirrelEvent} = require('./squirrel_startup');
 const {writeFileAtomic, readTextFile, removeFile} = require('./core/storage');
+const {credentials: dxCredentials} = require('./core/donations/donatex_auth');
 const {createTokenStore, AUTH_SERVICES} = require('./core/token_store');
 const {createSettingsStore} = require('./core/settings_store');
 const {createAuthManager} = require('./core/auth_manager');
@@ -32,6 +33,7 @@ const paths = {
     settings: path.join(savesDir, 'settings.json'),
     tokens: path.join(savesDir, 'auth_tokens.json'),
     authMeta: path.join(savesDir, 'auth_meta.json'),
+    goal: path.join(savesDir, 'goal.json'),
     timer: path.join(savesDir, 'timer_value.txt'),
     stopwatch: path.join(savesDir, 'stopwatch_save.txt'),
     donatexState: path.join(savesDir, 'donatex_state.json'),
@@ -57,10 +59,15 @@ function migrateLegacySaves() {
     if (fs.existsSync(paths.migration)) return;
 
     const copied = [];
+    let pendingTokens = false;
     for (const name of ['settings.json', 'auth_tokens.json', 'timer_value.txt', 'stopwatch_save.txt']) {
         const target = path.join(savesDir, name);
         try {
             if (fs.existsSync(target)) continue;
+            if (target === paths.tokens) {
+                pendingTokens = fs.existsSync(path.join(legacySavesDir, name));
+                continue;
+            }
             const data = readTextFile(path.join(legacySavesDir, name));
             if (data === null) continue;
             writeFileAtomic(target, data);
@@ -71,7 +78,7 @@ function migrateLegacySaves() {
     }
 
     try {
-        writeJson(paths.migration, {from: legacySavesDir, copied, at: new Date().toISOString()});
+        writeJson(paths.migration, {from: legacySavesDir, copied, pendingTokens, at: new Date().toISOString()});
         if (copied.length) console.log(`[storage] Сохранения перенесены в ${savesDir}: ${copied.join(', ')}`);
     } catch (e) {
         console.error('[storage] Не удалось записать отметку о переносе:', e);
@@ -137,11 +144,17 @@ const tokenStore = createTokenStore({
 });
 
 let tokens = {};
+
+function controlTokens(all) {
+    return dxCredentials(all.donateX) ? {...all, donateX: true} : all;
+}
 const donationStatuses = {DA: 'disconnected', DX: 'disconnected', BY: 'disconnected'};
 
 const timerCore = createTimerCore({
     settings: settingsStore,
     storage: {
+        loadGoal: () => readJson(paths.goal, null),
+        saveGoal: (goal) => goal ? writeJson(paths.goal, goal) : removeFile(paths.goal),
         loadTimer: () => readTextFile(paths.timer),
         saveTimer: (text) => writeFileAtomic(paths.timer, text),
         removeTimer: () => removeFile(paths.timer),
@@ -193,10 +206,10 @@ const donateX = createDonateX({
 const boosty = createBoosty({
     ...donationHandlers,
     getCredentials: () => tokens.boosty || '',
-    saveCredentials: async (serialized) => {
+    saveCredentials: async (serialized, previous) => {
+        if (!await tokenStore.update('boosty', serialized, previous)) return;
         tokens = {...tokens, boosty: serialized};
-        await tokenStore.update('boosty', serialized);
-        sendTo(controlWin, 'auth-tokens:changed', tokens);
+        sendTo(controlWin, 'auth-tokens:changed', controlTokens(tokens));
     },
     onStatus: (status) => {
         makeStatusHandler('BY')(status);
@@ -245,13 +258,15 @@ async function refreshTokens() {
     for (const service of AUTH_SERVICES) {
         if (servicesStarted && (previous[service] || '') !== (tokens[service] || '')) services[service].restart();
     }
-    sendTo(controlWin, 'auth-tokens:changed', tokens);
+    sendTo(controlWin, 'auth-tokens:changed', controlTokens(tokens));
 }
 
 const authManager = createAuthManager({
+    clearBoostySession: boostyLogin.clear,
+    dxClientId: (process.env.DONATEX_CLIENT_ID || C.DX_CLIENT_ID).trim(),
     tokens: {
         read: () => tokenStore.read(),
-        update: (service, token) => tokenStore.update(service, token),
+        update: (service, token, expected) => tokenStore.update(service, token, expected),
         remove: (service) => tokenStore.remove(service)
     },
     meta: {
@@ -273,12 +288,15 @@ function startOverlay() {
     if (overlay) return;
     overlay = startOverlayServer({
         port: OVERLAY_PORT,
+        onError: (err) => dialog.showErrorBox('Оверлей недоступен',
+            `Не удалось запустить сервер на порту ${OVERLAY_PORT} (${err.code}). Оверлей и вход в DonationAlerts недоступны. Освободите порт и перезапустите программу.`),
         host: '0.0.0.0',
         basePath: C.OVERLAY_BASE_PATH,
         overlayDir: path.join(__dirname, 'view'),
         authPagePath: path.join(__dirname, 'auth', 'auth_success.html'),
         isAuthPending: (service) => authManager.isAuthPending(service),
-        onAuthCallback: (_service, payload) => authManager.handleDaCallback(payload)
+        onAuthCallback: (service, payload) => service === 'donateX'
+            ? authManager.handleDxCallback(payload) : authManager.handleDaCallback(payload)
     });
     overlay.push(timerCore.getSnapshot());
 }
@@ -369,6 +387,7 @@ function createWindows() {
     timerWin.loadFile(path.join(__dirname, 'view', 'index.html'));
 
     controlWin = new BrowserWindow({
+        parent: timerWin,
         width: 520,
         height: 520,
         title: 'Timer Control',
@@ -379,6 +398,16 @@ function createWindows() {
         skipTaskbar: true,
         webPreferences: {...SECURE_WEB_PREFERENCES, preload: path.join(__dirname, 'preload', 'control_preload.js')}
     });
+    controlWin.on('close', (event) => {
+        if (!shutDown && timerWin && !timerWin.isDestroyed()) {
+            event.preventDefault();
+            controlWin.hide();
+        }
+    });
+    controlWin.webContents.once('did-finish-load', () => {
+        const {active, hours} = timerCore.getGoal();
+        controlWin.webContents.send('goal:status', active, hours);
+    });
     controlWin.loadFile(path.join(__dirname, 'control', 'control.html'));
 
     const timerContents = timerWin.webContents;
@@ -387,11 +416,11 @@ function createWindows() {
     });
 
     timerWin.on('closed', () => {
+        timerWin = null;
         try {
             if (controlWin && !controlWin.isDestroyed()) controlWin.close();
         } catch {
         }
-        timerWin = null;
         controlWin = null;
     });
 }
@@ -441,7 +470,7 @@ function registerIpcHandlers() {
 
     handle('donation:get-statuses', () => ({...donationStatuses}));
 
-    handle('auth-tokens:get', () => tokenStore.read());
+    handle('auth-tokens:get', async () => controlTokens(await tokenStore.read()));
     handle('accounts:get', () => authManager.getAccounts());
     handle('auth:da-login', () => authManager.startDaLogin());
     handle('auth:dx-save', (token) => authManager.saveDxToken(token));
@@ -449,7 +478,7 @@ function registerIpcHandlers() {
     handle('auth:boosty-login', (blog) => loginToBoosty(blog));
     handle('boosty:inspect', () => inspectBoosty());
     handle('auth:logout', (service) => authManager.logout(service));
-    on('auth:dx-open-settings', () => authManager.openDxSettings());
+    handle('auth:dx-login', () => authManager.startDxLogin());
 }
 
 app.on('web-contents-created', (_event, contents) => {
@@ -470,6 +499,17 @@ app.on('second-instance', () => {
 app.whenReady().then(async () => {
     if (!isPrimary) return;
     registerIpcHandlers();
+    const marker = readJson(paths.migration, {});
+    if (marker.pendingTokens) {
+        try {
+            await tokenStore.importLegacy(path.join(legacySavesDir, 'auth_tokens.json'));
+            marker.pendingTokens = false;
+            marker.copied.push('auth_tokens.json');
+            writeJson(paths.migration, marker);
+        } catch (e) {
+            console.error('[storage] Не удалось безопасно перенести токены:', e);
+        }
+    }
     await tokenStore.upgradeEncryption();
     tokens = await tokenStore.read();
     timerCore.start();

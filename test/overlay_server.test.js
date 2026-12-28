@@ -196,3 +196,29 @@ test('сервер закрывается и освобождает порт', a
     await new Promise((r) => setTimeout(r, 50));
     assert.equal((await request(ctx.port, '/overlay/state')).status, 200);
 });
+
+test('занятый порт передаёт ошибку в главное окно', async () => {
+    const port = await freePort();
+    const first = startOverlayServer({port, host: '127.0.0.1', overlayDir: VIEW_DIR});
+    let second;
+    try {
+        await request(port, '/overlay/state');
+        const err = await new Promise(resolve => {
+            second = startOverlayServer({port, host: '127.0.0.1', overlayDir: VIEW_DIR, onError: resolve});
+        });
+        assert.equal(err.code, 'EADDRINUSE');
+    } finally {
+        await second?.close();
+        await first.close();
+    }
+});
+
+test('DonateX: код передаётся только локально во время входа и не попадает в ответ', async () => {
+    const ctx = await start({isAuthPending: service => service === 'donateX'});
+    const url = '/auth/dx?code=private-code&state=s1';
+    assert.equal((await request(ctx.port, url, {headers: {'X-Forwarded-For': 'example'}})).status, 404);
+    const res = await request(ctx.port, url);
+    assert.equal(res.status, 200);
+    assert.doesNotMatch(res.body, /private-code/);
+    assert.deepEqual(ctx.callbacks, [['donateX', {code: 'private-code', state: 's1'}]]);
+});

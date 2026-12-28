@@ -73,7 +73,7 @@ async function requestJson(fetchImpl, timers, url, {method = 'GET', headers = {}
             method,
             signal: controller.signal,
             headers,
-            body: body === undefined ? undefined : JSON.stringify(body)
+            body: typeof body === 'string' ? body : JSON.stringify(body)
         });
         let json = null;
         try {
