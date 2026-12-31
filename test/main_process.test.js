@@ -4,7 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const Module = require('module');
-const {ROOT} = require('./helpers/fake_env');
+const {ROOT, FakeWebSocket} = require('./helpers/fake_env');
 
 const APP_ENTRIES = ['main.js', 'constants.js', 'squirrel_startup.js', 'core', 'preload', 'view', 'control', 'auth'];
 
@@ -161,9 +161,14 @@ function launch(appCtx) {
         return originalLoad.call(this, request, parent, ...rest);
     };
     const savedFetch = globalThis.fetch;
+    const savedSocket = globalThis.WebSocket;
+    globalThis.WebSocket = FakeWebSocket;
     const fetchCalls = [];
     globalThis.fetch = async (url) => {
         fetchCalls.push(url);
+        if (appCtx.memeProfile && url === 'https://memealerts.com/api/user/current') {
+            return {ok: true, status: 200, json: async () => appCtx.memeProfile};
+        }
         return {ok: false, status: 401, json: async () => null, headers: {get: () => null}};
     };
     try {
@@ -207,6 +212,7 @@ function launch(appCtx) {
             api.unloaded = true;
             api.emitApp('before-quit');
             globalThis.fetch = savedFetch;
+            globalThis.WebSocket = savedSocket;
             for (const key of Object.keys(require.cache)) {
                 if (key.startsWith(appCtx.appDir)) delete require.cache[key];
             }
@@ -555,6 +561,47 @@ test('без шифрования старый токен не копирует�
         assert.equal(JSON.parse(second.file('auth_tokens.json')).encrypted, true);
         assert.equal((await second.invoke('auth-tokens:get')).donateX, 'old');
     }));
+
+test('MemeAlerts: подключение, оплата, цель, перезапуск, повтор события и выход', () => withApp({encryption: true}, async ctx => {
+    ctx.memeProfile = {id: 'uid'};
+    const start = async () => {
+        const main = launch(ctx);
+        await main.ready();
+        await main.loadWindows();
+        return main;
+    };
+    const connect = () => {
+        const ws = FakeWebSocket.instances.at(-1);
+        ws.serverOpen();
+        ws.serverMessage('0{"sid":"id"}');
+        ws.serverMessage('40{"sid":"socket"}');
+        return (eventId, event) => ws.serverMessage('42' + JSON.stringify(['uid', {type: 4, data: {eventId, event}}]));
+    };
+    const main = await start();
+    const url = 'https://memealerts.com/demo/obs?obsToken=example-only&mode=OBS';
+    assert.equal((await main.invoke('auth:ma-connect', url)).ok, true);
+    const send = connect();
+    assert.equal(main.invoke('donation:get-statuses').MA, 'connected');
+    assert.equal(JSON.parse(main.file('auth_tokens.json')).encrypted, true);
+    assert.deepEqual(await main.invoke('auth-tokens:get'), {memeAlerts: true});
+    assert.doesNotMatch(JSON.stringify(main.windows[1].sent), /example-only/);
+    const pack = {kind: 'buy-currency', packPrice: 300, packValue: 500};
+    send('p', pack);
+    send('spent', {kind: 'public-donation-sent', donationCurrencyType: 'coins', donationAmount: 500});
+    assert.equal(main.invoke('timer:get-state').remaining, '05:18:00');
+    main.send('goal:activate', {hours: 1});
+    send('cash', {kind: 'public-donation-sent', donationCurrencyType: 'currency', donationAmount: 1000});
+    assert.equal(main.overlay.pushed.at(-1).remaining, '06:18:00');
+    main.unload();
+    const again = await start();
+    const sendAgain = connect();
+    sendAgain('p', pack);
+    assert.equal(again.invoke('timer:get-state').remaining, '06:18:00');
+    assert.equal((await again.invoke('auth:logout', 'memeAlerts')).ok, true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(again.invoke('donation:get-statuses').MA, 'disconnected');
+    assert.deepEqual(await again.invoke('auth-tokens:get'), {});
+}));
 
 test('DonateX: окно управления получает только признак входа через OAuth', () => withApp({
     encryption: true, saves: {'auth_tokens.json': JSON.stringify({donateX: 'dx-oauth:' + JSON.stringify({

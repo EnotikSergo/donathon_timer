@@ -12,6 +12,7 @@ const {createTimerCore} = require('./core/timer_core');
 const {createDonationAlerts} = require('./core/donations/donation_alerts');
 const {createDonateX} = require('./core/donations/donatex');
 const {createBoosty} = require('./core/donations/boosty');
+const {createMemeAlerts} = require('./core/donations/memealerts');
 const {normalizeBlog} = require('./core/donations/boosty_auth');
 const {createBoostyLogin} = require('./core/boosty_login');
 const {startOverlayServer} = require('./core/overlay_server');
@@ -38,6 +39,7 @@ const paths = {
     stopwatch: path.join(savesDir, 'stopwatch_save.txt'),
     donatexState: path.join(savesDir, 'donatex_state.json'),
     boostyState: path.join(savesDir, 'boosty_state.json'),
+    memeAlertsState: path.join(savesDir, 'memealerts_state.json'),
     migration: path.join(savesDir, 'migration.json')
 };
 
@@ -146,9 +148,12 @@ const tokenStore = createTokenStore({
 let tokens = {};
 
 function controlTokens(all) {
-    return dxCredentials(all.donateX) ? {...all, donateX: true} : all;
+    const visible = {...all};
+    if (dxCredentials(all.donateX)) visible.donateX = true;
+    if (all.memeAlerts) visible.memeAlerts = true;
+    return visible;
 }
-const donationStatuses = {DA: 'disconnected', DX: 'disconnected', BY: 'disconnected'};
+const donationStatuses = {DA: 'disconnected', DX: 'disconnected', BY: 'disconnected', MA: 'disconnected'};
 
 const timerCore = createTimerCore({
     settings: settingsStore,
@@ -222,7 +227,20 @@ const boosty = createBoosty({
     }
 });
 
-const services = {donationAlerts, donateX, boosty};
+const memeAlerts = createMemeAlerts({
+    ...donationHandlers,
+    getCredentials: () => tokens.memeAlerts,
+    onStatus: (status) => {
+        makeStatusHandler('MA')(status);
+        authManager.reportServiceStatus('memeAlerts', status);
+    },
+    state: {
+        load: () => readJson(paths.memeAlertsState, null),
+        save: (data) => writeJson(paths.memeAlertsState, data)
+    }
+});
+
+const services = {donationAlerts, donateX, boosty, memeAlerts};
 
 const boostyLogin = createBoostyLogin({
     BrowserWindow,
@@ -252,11 +270,13 @@ async function loginToBoosty(blogRaw) {
     return authManager.saveBoostyToken(cookieHeader, blog);
 }
 
-async function refreshTokens() {
+async function refreshTokens(reconnect) {
     const previous = tokens;
     tokens = await tokenStore.read();
     for (const service of AUTH_SERVICES) {
-        if (servicesStarted && (previous[service] || '') !== (tokens[service] || '')) services[service].restart();
+        if (servicesStarted && (service === reconnect || (previous[service] || '') !== (tokens[service] || ''))) {
+            services[service].restart();
+        }
     }
     sendTo(controlWin, 'auth-tokens:changed', controlTokens(tokens));
 }
@@ -367,6 +387,7 @@ function startServices() {
     donationAlerts.start();
     donateX.start();
     boosty.start();
+    memeAlerts.start();
 }
 
 const SECURE_WEB_PREFERENCES = {
@@ -479,6 +500,7 @@ function registerIpcHandlers() {
     handle('boosty:inspect', () => inspectBoosty());
     handle('auth:logout', (service) => authManager.logout(service));
     handle('auth:dx-login', () => authManager.startDxLogin());
+    handle('auth:ma-connect', url => authManager.connectMemeAlerts(url));
 }
 
 app.on('web-contents-created', (_event, contents) => {
@@ -532,6 +554,7 @@ app.on('before-quit', () => {
     donationAlerts.stop();
     donateX.stop();
     boosty.stop();
+    memeAlerts.stop();
     if (overlay) overlay.close();
 });
 

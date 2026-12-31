@@ -12,6 +12,8 @@ const dynamicPriceStepInput = document.getElementById('dynamicPriceStepInput');
 const serviceSelect = document.getElementById('serviceSelect');
 const boostyBlogRow = document.getElementById('boostyBlogRow');
 const boostyBlogInput = document.getElementById('boostyBlogInput');
+const memeAlertsRow = document.getElementById('memeAlertsRow');
+const memeAlertsUrl = document.getElementById('memeAlertsUrl');
 const requestTokenBtn = document.getElementById('requestTokenBtn');
 const logoutBtn = document.getElementById('logoutBtn');
 const boostyCheckBtn = document.getElementById('boostyCheckBtn');
@@ -47,7 +49,8 @@ ipcRenderer.on('goal:status', (_e, active, hours) => {
 const indicators = {
     DA: document.getElementById('status-da'),
     DX: document.getElementById('status-dx'),
-    BY: document.getElementById('status-by')
+    BY: document.getElementById('status-by'),
+    MA: document.getElementById('status-ma')
 };
 
 toggleBtn.addEventListener('click', () => {
@@ -121,6 +124,8 @@ function setIndicator(system, state) {
         case 'connected':
             el.classList.add('green');
             break;
+        case 'invalid':
+        case 'storageError':
         case 'error':
             el.classList.add('red');
             break;
@@ -185,7 +190,7 @@ function setLocalStatus(text, kind) {
     renderTokenStatus();
 }
 
-const SERVICE_NAMES = {donationAlerts: 'DonationAlerts', donateX: 'DonateX', boosty: 'Boosty'};
+const SERVICE_NAMES = {donationAlerts: 'DonationAlerts', donateX: 'DonateX', boosty: 'Boosty', memeAlerts: 'MemeAlerts'};
 
 function storedBoostyBlog() {
     try {
@@ -197,7 +202,7 @@ function storedBoostyBlog() {
 
 function updateLogoutButton() {
     const service = serviceSelect.value;
-    logoutBtn.textContent = `Выйти из ${SERVICE_NAMES[service] || 'сервиса'}`;
+    logoutBtn.textContent = service === 'memeAlerts' ? 'Отключить MemeAlerts' : `Выйти из ${SERVICE_NAMES[service] || 'сервиса'}`;
     logoutBtn.disabled = service !== 'boosty' && !authTokens[service];
     boostyCheckBtn.hidden = service !== 'boosty';
     boostyCheckBtn.disabled = !authTokens.boosty;
@@ -245,6 +250,9 @@ function formatBoostyInspection(r) {
 
 function updateServicePanel() {
     const service = serviceSelect.value;
+    memeAlertsRow.hidden = service !== 'memeAlerts';
+    memeAlertsUrl.value = '';
+    requestTokenBtn.textContent = service === 'memeAlerts' ? 'Подключить MemeAlerts' : 'Запросить токен';
     boostyBlogRow.hidden = service !== 'boosty';
     if (service === 'boosty' && authTokens.boosty) boostyBlogInput.value = storedBoostyBlog();
     localStatus = null;
@@ -265,7 +273,24 @@ async function loadAuthTokens() {
 serviceSelect.addEventListener('change', updateServicePanel);
 
 requestTokenBtn.addEventListener('click', async () => {
-    if (serviceSelect.value === 'donationAlerts') {
+    if (serviceSelect.value === 'memeAlerts') {
+        const url = memeAlertsUrl.value.trim();
+        if (!url) return setLocalStatus('Вставьте ссылку на OBS-виджет MemeAlerts.', 'error');
+        requestTokenBtn.disabled = true;
+        logoutBtn.disabled = true;
+        setLocalStatus('Проверяем ссылку…', 'info');
+        try {
+            const result = await ipcRenderer.invoke('auth:ma-connect', url);
+            if (serviceSelect.value !== 'memeAlerts') return;
+            if (result.ok) memeAlertsUrl.value = '';
+            setLocalStatus(result.ok ? '' : result.error, 'error');
+        } catch {
+            if (serviceSelect.value === 'memeAlerts') setLocalStatus('Ошибка подключения MemeAlerts.', 'error');
+        } finally {
+            requestTokenBtn.disabled = false;
+            updateLogoutButton();
+        }
+    } else if (serviceSelect.value === 'donationAlerts') {
         const result = await ipcRenderer.invoke('auth:da-login');
         if (result && result.ok) {
             setLocalStatus('');
@@ -321,9 +346,11 @@ logoutBtn.addEventListener('click', async () => {
         const result = await ipcRenderer.invoke('auth:logout', service);
         if (result && result.ok) {
             authTokens[service] = '';
+            if (service === 'memeAlerts') memeAlertsUrl.value = '';
             setLocalStatus(service === 'donationAlerts'
                 ? 'Токен удалён. Полностью отозвать доступ можно в настройках DonationAlerts'
-                : service === 'boosty' ? 'Сессия Boosty очищена' : 'Токен удалён из программы', 'info');
+                : service === 'boosty' ? 'Сессия Boosty очищена'
+                    : service === 'memeAlerts' ? 'Ссылка удалена из программы' : 'Токен удалён из программы', 'info');
         } else {
             setLocalStatus((result && result.error) || 'Не удалось выйти', 'error');
         }

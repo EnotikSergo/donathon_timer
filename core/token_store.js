@@ -1,7 +1,7 @@
 const fs = require('fs');
 const {writeFileAtomic, readTextFile} = require('./storage');
 
-const AUTH_SERVICES = ['donationAlerts', 'donateX', 'boosty'];
+const AUTH_SERVICES = ['donationAlerts', 'donateX', 'boosty', 'memeAlerts'];
 
 function pickKnownTokens(obj) {
     const result = {};

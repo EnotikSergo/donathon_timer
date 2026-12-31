@@ -13,6 +13,7 @@ const DA_SCOPES = ['oauth-user-show', 'oauth-donation-subscribe', 'oauth-donatio
 const DA_PROFILE_URL = 'https://www.donationalerts.com/api/v1/user/oauth';
 const DX_PROFILE_URL = 'https://donatex.gg/api/v1/user/me';
 const {createDxOAuth, dxHeaders} = require('./donations/donatex_auth');
+const {checkWidget} = require('./donations/memealerts');
 
 const LOGIN_TTL_MS = 10 * 60 * 1000;
 const EXPIRY_WARNING_MS = 7 * 24 * 60 * 60 * 1000;
@@ -30,13 +31,14 @@ function createAuthManager(deps) {
     const accounts = {
         donationAlerts: {status: 'none', name: '', message: '', warning: '', loginPending: false},
         donateX: {status: 'none', name: '', message: '', warning: ''},
+        memeAlerts: {status: 'none', name: '', message: '', warning: ''},
         boosty: {status: 'none', name: '', message: '', warning: ''}
     };
 
     const dx = createDxOAuth(deps, patch => setAccount('donateX', patch), verify);
     let pendingLogin = null;
     let pendingTimer = null;
-    const checkSeq = {donationAlerts: 0, donateX: 0, boosty: 0};
+    const checkSeq = {donationAlerts: 0, donateX: 0, boosty: 0, memeAlerts: 0};
 
     function emit() {
         try {
@@ -68,6 +70,7 @@ function createAuthManager(deps) {
     }
 
     async function verify(service) {
+        if (service === 'memeAlerts') return;
         const seq = ++checkSeq[service];
         const all = await tokens.read();
         if (seq !== checkSeq[service]) return;
@@ -297,7 +300,37 @@ function createAuthManager(deps) {
         return {ok: true};
     }
 
+    async function connectMemeAlerts(url) {
+        const seq = ++checkSeq.memeAlerts;
+        let credentials;
+        try {
+            credentials = await checkWidget(url, deps.fetch);
+        } catch (e) {
+            return {ok: false, error: e.message};
+        }
+        if (seq !== checkSeq.memeAlerts) return {ok: false, error: 'Подключение отменено.'};
+        try {
+            await tokens.update('memeAlerts', JSON.stringify(credentials));
+        } catch {
+            return {ok: false, error: 'Не удалось сохранить ссылку в зашифрованном виде.'};
+        }
+        await onTokensChanged('memeAlerts');
+        return {ok: true};
+    }
+
     function reportServiceStatus(service, status) {
+        if (service === 'memeAlerts') {
+            const states = {
+                connecting: {status: 'unverified', message: 'Подключение к MemeAlerts…'},
+                storageError: {status: 'unverified', message: 'История начислений не сохранена. Проверьте доступ к папке сохранений.'},
+                connected: {status: 'ok', message: ''},
+                disconnected: {status: 'none', message: ''},
+                invalid: {status: 'invalid', message: 'MemeAlerts отклонил подключение. Проверьте ссылку.'},
+                error: {status: 'unverified', message: 'Связь с MemeAlerts потеряна. Повторяем подключение.'}
+            };
+            setAccount(service, states[status]);
+            return;
+        }
         if (service !== 'boosty' || accounts.boosty.status === 'none') return;
         if (status === 'connected') {
             setAccount('boosty', {status: 'ok', message: '', warning: ''});
@@ -348,7 +381,7 @@ function createAuthManager(deps) {
     }
 
     return {
-        getAccounts, init, verify, isAuthPending, startDaLogin, handleDaCallback,
+        getAccounts, init, verify, isAuthPending, startDaLogin, handleDaCallback, connectMemeAlerts,
         saveDxToken, saveBoostyToken, reportServiceStatus, logout, startDxLogin: dx.start, handleDxCallback: dx.callback
     };
 }

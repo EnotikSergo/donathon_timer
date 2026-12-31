@@ -6,6 +6,7 @@ const INVOKE_CHANNELS = new Set([
     'accounts:get',
     'auth:da-login',
     'auth:dx-login',
+    'auth:ma-connect',
     'auth:boosty-login',
     'boosty:inspect',
     'auth:logout',

@@ -53,6 +53,9 @@
                 <div class="ds-item">
                     BY <span id="status-by" class="status-dot black"></span>
                 </div>
+                <div class="ds-item" title="MemeAlerts">
+                    MA <span id="status-ma" class="status-dot black"></span>
+                </div>
             </div>
         </div>
         <div class="cp-footer">
@@ -72,12 +75,19 @@
                     <option value="donationAlerts">DonationAlerts</option>
                     <option value="donateX">DonateX</option>
                     <option value="boosty">Boosty</option>
+                    <option value="memeAlerts">MemeAlerts</option>
                 </select>
             </div>
 
             <div class="cp-row" id="boostyBlogRow" style="flex-direction: column; align-items: stretch; gap: 6px;" hidden>
                 <label for="boostyBlogInput">Блог Boosty:</label>
                 <input type="text" id="boostyBlogInput" placeholder="boosty.to/имя_блога" autocomplete="off" spellcheck="false">
+            </div>
+
+            <div class="cp-row" id="memeAlertsRow" style="flex-direction: column; align-items: stretch; gap: 6px;" hidden>
+                <label for="memeAlertsUrl">Ссылка на OBS-виджет</label>
+                <input type="password" id="memeAlertsUrl" placeholder="https://memealerts.com/…" autocomplete="off" spellcheck="false">
+                <small>Время добавляют денежные донаты и покупки мемкоинов. Траты монет не учитываются.</small>
             </div>
 
             <div class="token-buttons">

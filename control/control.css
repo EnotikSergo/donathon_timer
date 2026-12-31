@@ -96,6 +96,12 @@ input::-webkit-inner-spin-button {
     margin: 0;
 }
 
+.donation-status {
+    justify-content: space-between;
+    font-size: 14px;
+    white-space: nowrap;
+}
+
 .status-dot {
     display: inline-block;
     width: 12px;
@@ -184,6 +190,7 @@ input::-webkit-inner-spin-button {
 }
 
 .token-auth-panel select,
+#memeAlertsUrl,
 .token-auth-panel input[type="text"] {
     background: rgba(255, 255, 255, .08);
     border: 1px solid rgba(255, 255, 255, .18);
@@ -198,6 +205,7 @@ input::-webkit-inner-spin-button {
 }
 
 .token-auth-panel select:focus,
+#memeAlertsUrl:focus,
 .token-auth-panel input[type="text"]:focus {
     border-color: #4facfe;
 }
