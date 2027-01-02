@@ -585,12 +585,13 @@ test('MemeAlerts: подключение, оплата, цель, перезап
     assert.equal(JSON.parse(main.file('auth_tokens.json')).encrypted, true);
     assert.deepEqual(await main.invoke('auth-tokens:get'), {memeAlerts: true});
     assert.doesNotMatch(JSON.stringify(main.windows[1].sent), /example-only/);
-    const pack = {kind: 'buy-currency', packPrice: 300, packValue: 500};
+    const pack = {kind: 'buy-currency', packPrice: 300, packValue: 500, paymentSystem: 'TEST', paymentType: 'test'};
     send('p', pack);
     send('spent', {kind: 'public-donation-sent', donationCurrencyType: 'coins', donationAmount: 500});
     assert.equal(main.invoke('timer:get-state').remaining, '05:18:00');
     main.send('goal:activate', {hours: 1});
-    send('cash', {kind: 'public-donation-sent', donationCurrencyType: 'currency', donationAmount: 1000});
+    send('cash', {kind: 'public-donation-sent', donationCurrencyType: 'currency', donationAmount: 1000,
+        paymentSystem: 'TEST', paymentType: 'test', paymentSystemCurrency: 'RUB'});
     assert.equal(main.overlay.pushed.at(-1).remaining, '06:18:00');
     main.unload();
     const again = await start();
